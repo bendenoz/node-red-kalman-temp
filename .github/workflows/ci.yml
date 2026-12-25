@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20, 22]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: yarn
+
+      - run: yarn install --frozen-lockfile
+      - run: yarn test
+      - run: yarn build
+      - name: Verify Node-RED build artifacts
+        run: |
+          test -f dist/kalman-temp.js
+          test -f dist/kalman-temp.html
+          test -f dist/imm-filter.js
+          test -f dist/kalman-filter.js
+          test ! -f dist/kalman-temp.test.js
+          test ! -f dist/imm-filter.test.js
+          test ! -f dist/kalman-filter.test.js
+          test ! -f dist/3R2C-filter.test.js
+          node -e "const fn = require('./dist/kalman-temp.js'); if (typeof fn !== 'function') throw new Error('Expected node initializer function');"

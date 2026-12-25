@@ -3,6 +3,8 @@ import StateType from "kalman-filter/lib/state";
 import fs from "fs";
 import path from "path";
 
+const WRITE_FIXTURE_OUTPUT = process.env.WRITE_FIXTURE_OUTPUT === "1";
+
 /*
 --- Identified Parameters ---
 R1 (Internal-Mass):   0.0016 K/W
@@ -44,7 +46,7 @@ describe("3R2C filter (stub)", () => {
 
     const stDvTC = 0.8;
 
-    const [initTime, initTin, initTout, , initQheat] = rows[0];
+    const [initTime, initTin] = rows[0];
     let currentTS = new Date(initTime).getTime();
 
     // see also this discussion https://gemini.google.com/app/39d791991948de4f
@@ -113,7 +115,7 @@ describe("3R2C filter (stub)", () => {
 
     let previousCorrected: StateType | null = null;
 
-    const result: Number[][] = [];
+    const result: (string | number)[][] = [];
 
     rows.slice(1).forEach((cols) => {
       const [time, tIn, tOut, , QHeat] = cols;
@@ -133,17 +135,23 @@ describe("3R2C filter (stub)", () => {
       if (previousCorrected) {
         const {
           mean: [[xTIn], [xTmass], [xQbias]],
-          index,
         } = previousCorrected;
+        expect(Number.isFinite(xTIn)).toBe(true);
+        expect(Number.isFinite(xTmass)).toBe(true);
+        expect(Number.isFinite(xQbias)).toBe(true);
         result.push([ts, tIn, xTIn, xTmass, xQbias / 100, tOut]);
       }
     });
-    console.log(result);
-    const tsvLines = result.map((row) => row.join("\t")).join("\n");
-    const outPath = path.resolve(
-      __dirname,
-      "../fixtures/feeds_202502_regression_result.tsv"
-    );
-    fs.writeFileSync(outPath, tsvLines, "utf8");
+
+    expect(result.length).toBe(rows.length - 1);
+
+    if (WRITE_FIXTURE_OUTPUT) {
+      const tsvLines = result.map((row) => row.join("\t")).join("\n");
+      const outPath = path.resolve(
+        __dirname,
+        "../fixtures/feeds_202502_regression_result.tsv"
+      );
+      fs.writeFileSync(outPath, tsvLines, "utf8");
+    }
   });
 });

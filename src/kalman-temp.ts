@@ -1,148 +1,253 @@
-import { Node, NodeDef, NodeAPI } from "node-red";
-import { KalmanFilter } from "./kalman-filter";
-import { performance } from "perf_hooks";
+import { Node, NodeDef, NodeAPI, NodeStatus } from "node-red";
+import { IMMFilter } from "./imm-filter";
+
+export const DEFAULT_MAX_PREDICT_GAP_SEC = 3600; // 1 hour
+
+export interface ConfigNumberBounds {
+  minExclusive?: number;
+  minInclusive?: number;
+  maxExclusive?: number;
+  maxInclusive?: number;
+}
+
+/**
+ * Parse a numeric Node-RED config field safely (handles strings, blanks, and 0).
+ */
+export function parseConfigNumber(
+  raw: number | string | undefined,
+  fallback: number,
+  bounds: ConfigNumberBounds = {}
+): number {
+  const isNumericInput =
+    typeof raw === "number" ||
+    (typeof raw === "string" && raw.trim() !== "");
+  if (!isNumericInput) return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  if (bounds.minExclusive !== undefined && n <= bounds.minExclusive) {
+    return fallback;
+  }
+  if (bounds.minInclusive !== undefined && n < bounds.minInclusive) {
+    return fallback;
+  }
+  if (bounds.maxExclusive !== undefined && n >= bounds.maxExclusive) {
+    return fallback;
+  }
+  if (bounds.maxInclusive !== undefined && n > bounds.maxInclusive) {
+    return fallback;
+  }
+  return n;
+}
 
 export interface KalmanTempNodeDef extends NodeDef {
-  R?: number;
-  Q?: number;
-  predictInterval?: number;
-  lookAhead?: number;
-  fastQFactor?: number;
+  label?: string;
+  R?: number | string;
+  Q?: number | string;
+  predictInterval?: number | string;
+  lookAhead?: number | string;
+  fastQFactor?: number | string;
+  maxPredictGap?: number | string;
   topic?: string;
 }
 
-// Markov / fusion parameters (allocated once)
-const P11 = 0.995;
-const P22 = 0.95;
-const Pi = [
-  [P11, 1 - P11],
-  [1 - P22, P22],
-];
-
 interface Props {
-  kfSlow: KalmanFilter;
-  kfFast: KalmanFilter;
-  // dynamic fusion state
-  mu: [number, number];
+  imm: IMMFilter;
+  lastMsg: Record<string, unknown>;
 }
 
-module.exports = function (RED: NodeAPI) {
-  function KalmanTempNode(this: Node, config: KalmanTempNodeDef) {
-    RED.nodes.createNode(this, config);
-    const node = this;
+function formatStatus(
+  temp: number,
+  rate: number,
+  slowMu: number,
+  fastQFactor: number,
+  isPrediction: boolean
+): NodeStatus {
+  let dir = "→";
+  if (rate > 0.05) dir = "↑";
+  else if (rate > 0.01) dir = "↗";
+  else if (rate < -0.05) dir = "↓";
+  else if (rate < -0.01) dir = "↘";
 
-    // Set default values using nullish coalescing operator
-    const R = config.R ?? 0.2;
-    const Q = config.Q ?? 0.001;
-    const interval = Math.max(config.predictInterval ?? 60, 1) * 1000; // Ensure interval is positive
-    const lookAhead = Math.max(config.lookAhead ?? 0, 0) * 1000; // Ensure lookAhead is non-negative
-    // fastQFactor may be missing on node upgrade; default to 1
-    let fastQFactor = Number((config as any).fastQFactor ?? 1);
-    if (!isFinite(fastQFactor) || fastQFactor <= 0) {
-      fastQFactor = 1;
+  const isSingleMode = fastQFactor === 1;
+  const isSlow = isSingleMode || slowMu >= 0.5;
+  const modeSuffix = isSingleMode ? "" : isSlow ? " slow" : " fast";
+  const sign = rate >= 0 ? "+" : "";
+
+  return {
+    fill: isSlow ? "green" : "blue",
+    shape: isPrediction ? "ring" : "dot",
+    text: `${dir} ${temp.toFixed(2)} °C (${sign}${rate.toFixed(3)} °C/m)${modeSuffix}`,
+  };
+}
+
+const nodeInit = Object.assign(
+  function (RED: NodeAPI) {
+    function KalmanTempNode(this: Node, config: KalmanTempNodeDef) {
+      RED.nodes.createNode(this, config);
+      const node = this;
+
+      const R = parseConfigNumber(config.R, 0.2, { minExclusive: 0 });
+      const Q = parseConfigNumber(config.Q, 0.001, { minExclusive: 0 });
+      const intervalMs =
+        parseConfigNumber(config.predictInterval, 60, { minInclusive: 1 }) *
+        1000;
+      const lookAheadMs =
+        parseConfigNumber(config.lookAhead, 0, { minInclusive: 0 }) * 1000;
+      // fastQFactor may be missing on upgraded nodes; default to 1 for backward compatibility
+      const fastQFactor = parseConfigNumber(config.fastQFactor, 1, {
+        minExclusive: 0,
+      });
+      // 0 disables stale-gap pause
+      const maxPredictGapMs =
+        parseConfigNumber(config.maxPredictGap, DEFAULT_MAX_PREDICT_GAP_SEC, {
+          minInclusive: 0,
+        }) * 1000;
+
+      let props: Props | undefined;
+      let timeoutId: NodeJS.Timeout | undefined;
+
+      const setStatus = (status: NodeStatus) => {
+        if (typeof node.status === "function") {
+          node.status(status);
+        }
+      };
+
+      const emitState = (
+        sendNow: number,
+        isPrediction: boolean,
+        baseMsg: Record<string, unknown>,
+        nodeSend: (msg: any) => void
+      ) => {
+        if (!props) return;
+        if (isPrediction || lookAheadMs > 0) {
+          props.imm.predict(sendNow + lookAheadMs);
+        }
+        const [fusedTemp, fusedRate] = props.imm.mean();
+        if (
+          fusedTemp === null ||
+          fusedRate === null ||
+          !Number.isFinite(fusedTemp) ||
+          !Number.isFinite(fusedRate)
+        ) {
+          return;
+        }
+
+        let outMsg: Record<string, unknown>;
+        if (isPrediction) {
+          outMsg =
+            RED.util && typeof RED.util.cloneMessage === "function"
+              ? (RED.util.cloneMessage(baseMsg as any) as Record<
+                  string,
+                  unknown
+                >)
+              : { ...baseMsg };
+          if (RED.util && typeof RED.util.generateId === "function") {
+            outMsg._msgid = RED.util.generateId();
+          } else {
+            delete outMsg._msgid;
+          }
+        } else {
+          outMsg = { ...baseMsg };
+        }
+
+        outMsg.payload = fusedTemp;
+        outMsg.rate = fusedRate;
+        outMsg.slowConfidence = props.imm.mu[0];
+        outMsg.topic = config.topic || (baseMsg.topic as string | undefined);
+
+        setStatus(
+          formatStatus(
+            fusedTemp,
+            fusedRate,
+            props.imm.mu[0],
+            fastQFactor,
+            isPrediction
+          )
+        );
+        nodeSend([outMsg]);
+      };
+
+      const schedulePrediction = (nodeSend: (msg: any) => void) => {
+        if (timeoutId) {
+          clearTimeout(timeoutId);
+          timeoutId = undefined;
+        }
+        timeoutId = setTimeout(() => {
+          timeoutId = undefined;
+          if (!props) return;
+          const now = Date.now();
+          if (
+            maxPredictGapMs > 0 &&
+            now - props.imm.correctTS >= maxPredictGapMs
+          ) {
+            const [lastTemp] = props.imm.mean();
+            setStatus({
+              fill: "yellow",
+              shape: "ring",
+              text:
+                lastTemp !== null
+                  ? `Stale (last ${lastTemp.toFixed(2)} °C)`
+                  : "Stale",
+            });
+            return;
+          }
+          emitState(now, true, props.lastMsg, nodeSend);
+          schedulePrediction(nodeSend);
+        }, intervalMs);
+      };
+
+      node.on("input", (msg, send, done) => {
+        const raw = msg.payload;
+        const isNumericInput =
+          typeof raw === "number" ||
+          (typeof raw === "string" && raw.trim() !== "");
+        const pv = isNumericInput ? Number(raw) : NaN;
+        if (!Number.isFinite(pv)) {
+          node.warn("Input must be a valid number.");
+          setStatus({ fill: "red", shape: "dot", text: "Invalid input" });
+          if (done) done();
+          return;
+        }
+
+        // Node-RED 0.x compat - https://nodered.org/docs/creating-nodes/node-js#sending-messages
+        const nodeSend =
+          send ||
+          function (...args: any[]) {
+            (node.send as any).apply(node, args);
+          };
+
+        const now = Date.now();
+        const msgRecord = msg as unknown as Record<string, unknown>;
+        if (!props) {
+          const imm = new IMMFilter({ R, Q, fastQFactor });
+          imm.init(pv, now);
+          props = { imm, lastMsg: msgRecord };
+        } else {
+          props.lastMsg = msgRecord;
+          props.imm.step(pv, now);
+        }
+
+        emitState(now, false, msgRecord, nodeSend);
+        schedulePrediction(nodeSend);
+        if (done) done();
+      });
+
+      node.on("close", () => {
+        if (timeoutId) {
+          clearTimeout(timeoutId);
+          timeoutId = undefined;
+        }
+        props = undefined;
+        setStatus({});
+      });
     }
 
-    let props: Props | undefined;
-    let timeoutId: NodeJS.Timeout | undefined;
-
-    const initProps = (initValue: number, initTs: number) => {
-      const slow = new KalmanFilter(R, Q);
-      const fast = new KalmanFilter(R, Q * fastQFactor);
-      slow.init(initValue, initTs);
-      fast.init(initValue, initTs);
-      props = {
-        kfSlow: slow,
-        kfFast: fast,
-        mu: [0, 1],
-      };
-    };
-
-    const schedulePrediction = (sendCallback: (now: number) => void) => {
-      clearTimeout(timeoutId);
-      timeoutId = setTimeout(() => {
-        const now = performance.now();
-        sendCallback(now);
-        schedulePrediction(sendCallback);
-      }, interval);
-    };
-
-    node.on("input", (msg, send, done) => {
-      const pv = Number(msg.payload);
-      if (isNaN(pv) || !isFinite(pv)) {
-        return node.warn("Input must be a valid number.");
-      }
-
-      // Node-RED 0.x compat - https://nodered.org/docs/creating-nodes/node-js#sending-messages
-      const nodeSend =
-        send ||
-        function (...args) {
-          node.send.apply(node, args);
-        };
-
-      const now = performance.now();
-      if (!props) {
-        initProps(pv, now);
-      }
-
-      // update filters with new measurement
-      props!.kfSlow.predict(now);
-      props!.kfSlow.correct(pv, now);
-
-      props!.kfFast.predict(now);
-      props!.kfFast.correct(pv, now);
-
-      // Multiple-Model Adaptive Estimation (MMAE):
-      // - compute per-model log-likelihoods (from each Kalman filter)
-      // - apply Markov-model prior (Pi) to get muPrior
-      // - weight by likelihoods (numerically stable via maxLogL) and normalize
-      // The resulting `props.mu` are the model posterior probabilities (confidence)
-      // for [slow, fast] models and are used to fuse predictions below.
-      // Markov chain weights update (use shared constants)
-      const logL = [
-        props!.kfSlow.logL ?? Number.NEGATIVE_INFINITY,
-        props!.kfFast.logL ?? Number.NEGATIVE_INFINITY,
-      ];
-      const muPrior = [
-        Pi[0][0] * props!.mu[0] + Pi[1][0] * props!.mu[1],
-        Pi[0][1] * props!.mu[0] + Pi[1][1] * props!.mu[1],
-      ];
-      const maxLogL = Math.max(...logL);
-      let w = muPrior.map((m, i) => m * Math.exp(logL[i] - maxLogL));
-      let muSum = w.reduce((a, b) => a + b, 0);
-      if (!isFinite(muSum) || muSum === 0) {
-        w = [0.5, 0.5];
-        muSum = 1;
-      }
-      props!.mu = [w[0] / muSum, w[1] / muSum];
-
-      const sendValue = (sendNow: number) => {
-        const predictionTime = sendNow + lookAhead;
-        // make prediction for look-ahead using fused strategy: predict both and fuse
-        props!.kfSlow.predict(predictionTime);
-        props!.kfFast.predict(predictionTime);
-        const slowP = props!.kfSlow.mean()[0] ?? 0;
-        const fastP = props!.kfFast.mean()[0] ?? 0;
-        const fusedP = props!.mu[0] * slowP + props!.mu[1] * fastP;
-
-        nodeSend([
-          {
-            ...(msg as any),
-            payload: fusedP,
-            topic: config.topic || msg.topic,
-            // expose slow-model confidence (mu[0]) as a lightweight metric
-            slowConfidence: props!.mu[0],
-          } as any,
-        ] as any);
-      };
-      sendValue(now);
-      schedulePrediction(sendValue);
-    });
-
-    node.on("close", () => {
-      clearTimeout(timeoutId);
-      props = undefined;
-    });
+    RED.nodes.registerType("kalman-temp", KalmanTempNode);
+  },
+  {
+    DEFAULT_MAX_PREDICT_GAP_SEC,
+    parseConfigNumber,
   }
+);
 
-  RED.nodes.registerType("kalman-temp", KalmanTempNode);
-};
+module.exports = nodeInit;

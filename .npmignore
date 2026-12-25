@@ -2,6 +2,10 @@ node_modules/
 src/
 fixtures/
 tests/
+.github/
+Dockerfile
+docker-compose.yml
+tsconfig*.json
+jest.config.js
 *.test.ts
 *.spec.ts
-docker-compose.yml

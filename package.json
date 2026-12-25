@@ -6,14 +6,17 @@
   },
   "author": "Benjamin Denozière <benjamin@denoziere.net>",
   "version": "1.1.2",
-  "main": "index.js",
+  "main": "dist/kalman-temp.js",
   "scripts": {
     "test": "jest",
-    "build": "tsc -p tsconfig.build.json"
+    "build": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node -e \"require('fs').copyFileSync('kalman-temp.html', 'dist/kalman-temp.html')\"",
+    "prepack": "npm run build",
+    "prepublishOnly": "npm test && npm run build"
   },
   "license": "MIT",
   "dependencies": {
-    "kalman-filter": "^2.3.0"
+    "kalman-filter": "^2.3.0",
+    "simple-linalg": "^1.2.0"
   },
   "keywords": [
     "node-red"
@@ -34,6 +37,6 @@
     "typescript": "^5.7.3"
   },
   "engines": {
-    "node": ">=10.10.0"
+    "node": ">=18.0.0"
   }
 }

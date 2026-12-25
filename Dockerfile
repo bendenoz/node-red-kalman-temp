@@ -13,6 +13,7 @@ COPY package.json yarn.lock ./
 # Install dependencies using Yarn
 RUN yarn install --production --frozen-lockfile
 
+# Run `yarn build` before building this image so dist/ contains compiled JS and kalman-temp.html
 COPY dist/ ./dist/
 
 WORKDIR /usr/src/node-red
@@ -22,4 +23,3 @@ EXPOSE 1880
 
 # Start Node-RED
 CMD ["yarn", "start", "--", "--userDir", "/data"]
-
