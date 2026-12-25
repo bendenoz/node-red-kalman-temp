@@ -1,4 +1,5 @@
 import { Node, NodeDef, NodeAPI, NodeStatus } from "node-red";
+import { performance as perfHooksPerformance } from "perf_hooks";
 import { IMMFilter } from "./imm-filter";
 
 export const DEFAULT_MAX_PREDICT_GAP_SEC = 3600; // 1 hour
@@ -59,9 +60,14 @@ interface Props {
 }
 
 function nowMs(): number {
-  return typeof globalThis.performance?.now === "function"
-    ? globalThis.performance.now()
-    : Date.now();
+  // Prefer global.performance when present (Node 16+ and Jest fake timers);
+  // fall back to perf_hooks.performance (monotonic since Node 8.5 / Node 10).
+  const globalPerf =
+    typeof global !== "undefined" ? (global as any).performance : undefined;
+  if (globalPerf && typeof globalPerf.now === "function") {
+    return globalPerf.now();
+  }
+  return perfHooksPerformance.now();
 }
 
 function formatStatus(

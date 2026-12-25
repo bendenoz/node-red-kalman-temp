@@ -63,7 +63,7 @@ function createHarness(configOverrides: Partial<KalmanTempNodeDef> = {}) {
     if (handlers.close) handlers.close();
   };
 
-  return { RED, node, sendInput, close };
+  return { RED, node, handlers, sendInput, close };
 }
 
 function loadEditorDefinition() {
@@ -412,6 +412,7 @@ describe("KalmanTempNode", () => {
     expect(def.defaults.predictInterval.validate("0")).toBe(false);
     expect(def.defaults.predictInterval.validate("0.5")).toBe(false);
 
+    expect(def.defaults.lookAhead.required).toBe(false);
     expect(def.defaults.lookAhead.validate(undefined)).toBe(true);
     expect(def.defaults.lookAhead.validate("0")).toBe(true);
     expect(def.defaults.lookAhead.validate("86400")).toBe(true);
@@ -419,7 +420,7 @@ describe("KalmanTempNode", () => {
     expect(def.defaults.lookAhead.validate("")).toBe(false);
     expect(def.defaults.lookAhead.validate("-1")).toBe(false);
 
-    expect(def.defaults.fastQFactor.required).toBe(true);
+    expect(def.defaults.fastQFactor.required).toBe(false);
     expect(def.defaults.fastQFactor.validate(undefined)).toBe(true);
     expect(def.defaults.fastQFactor.validate("")).toBe(false);
     expect(def.defaults.fastQFactor.validate("   ")).toBe(false);
@@ -454,6 +455,20 @@ describe("KalmanTempNode", () => {
     expect(currentNode.fastQFactor).toBe(10);
     expect(RED.notify).not.toHaveBeenCalled();
 
+    // oneditsave backfills blank fastQFactor/lookAhead to documented defaults
+    elements["#node-input-fastQFactor"].val("");
+    elements["#node-input-lookAhead"].val("   ");
+    def.oneditsave.call({});
+    expect(elements["#node-input-fastQFactor"].val()).toBe("10");
+    expect(elements["#node-input-lookAhead"].val()).toBe("0");
+
+    // oneditsave preserves explicit values
+    elements["#node-input-fastQFactor"].val("1");
+    elements["#node-input-lookAhead"].val("30");
+    def.oneditsave.call({});
+    expect(elements["#node-input-fastQFactor"].val()).toBe("1");
+    expect(elements["#node-input-lookAhead"].val()).toBe("30");
+
     // OpenWeatherMap example passes every validator with IMM enabled
     const exampleNode = (openWeatherExample as any[]).find(
       (n) => n.type === "kalman-temp"
@@ -463,6 +478,33 @@ describe("KalmanTempNode", () => {
     for (const [key, spec] of Object.entries<any>(def.defaults)) {
       if (typeof spec.validate === "function") {
         expect(spec.validate(exampleNode[key])).toBe(true);
+      }
+    }
+  });
+
+  it("works on Node 10 / Node-RED 0.19.x without global.performance, send, or done, and has no globalThis", () => {
+    const src = fs.readFileSync(
+      path.resolve(__dirname, "./kalman-temp.ts"),
+      "utf8"
+    );
+    expect(src).not.toContain("globalThis");
+
+    const origPerfDesc = Object.getOwnPropertyDescriptor(global, "performance");
+    try {
+      Object.defineProperty(global, "performance", {
+        value: undefined,
+        configurable: true,
+        writable: true,
+      });
+      const { node, handlers, close } = createHarness();
+      handlers.input({ payload: 21.5 }, undefined, undefined);
+      expect(node.error).not.toHaveBeenCalled();
+      expect(node.send).toHaveBeenCalledTimes(1);
+      expect(node.send.mock.calls[0][0][0].payload).toBeCloseTo(21.5, 10);
+      close();
+    } finally {
+      if (origPerfDesc) {
+        Object.defineProperty(global, "performance", origPerfDesc);
       }
     }
   });
