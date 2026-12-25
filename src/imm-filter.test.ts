@@ -76,44 +76,9 @@ function oneStepBench(
     const w1 = muPriorMmae[1] * Math.exp(ll[1] - maxLL);
     mmaeMu = [w0 / (w0 + w1), w1 / (w0 + w1)];
 
-    // True IMM 1-step-ahead prediction using mixed prior state
-    const dt = Math.max(0, (ts - imm.correctTS) / 1000);
-    const PiImm = transitionMatrix(dt, imm.tauSlow, imm.tauFast);
-    const muPriorImm: [number, number] = [
-      PiImm[0][0] * imm.mu[0] + PiImm[1][0] * imm.mu[1],
-      PiImm[0][1] * imm.mu[0] + PiImm[1][1] * imm.mu[1],
-    ];
-    const immPredProbe = new IMMFilter({
-      R,
-      Q,
-      fastQFactor,
-      tauSlow: imm.tauSlow,
-      tauFast: imm.tauFast,
-    });
-    immPredProbe.init(initVal, imm.correctTS);
-    immPredProbe.mu = [...imm.mu];
-    immPredProbe.kfSlow.setPreviousCorrected(
-      imm.kfSlow.previousCorrected!.mean.map((r: number[]) => [...r]),
-      imm.kfSlow.previousCorrected!.covariance.map((r: number[]) => [...r])
-    );
-    immPredProbe.kfFast.setPreviousCorrected(
-      imm.kfFast.previousCorrected!.mean.map((r: number[]) => [...r]),
-      imm.kfFast.previousCorrected!.covariance.map((r: number[]) => [...r])
-    );
-    const s0 = immPredProbe.kfSlow.previousCorrected!;
-    const s1 = immPredProbe.kfFast.previousCorrected!;
-    let immPred = 0;
-    for (let j = 0; j < 2; j++) {
-      const cj = muPriorImm[j];
-      const w = [
-        (PiImm[0][j] * imm.mu[0]) / cj,
-        (PiImm[1][j] * imm.mu[1]) / cj,
-      ];
-      const mx0 = w[0] * s0.mean[0][0] + w[1] * s1.mean[0][0];
-      const mx1 = w[0] * s0.mean[1][0] + w[1] * s1.mean[1][0];
-      immPred += muPriorImm[j] * (mx0 + mx1 * (dt / 60));
-    }
-    immErr += Math.abs(immPred - y);
+    // True IMM 1-step-ahead prediction via imm.predict(ts)
+    imm.predict(ts);
+    immErr += Math.abs((imm.mean()[0] as number) - y);
     imm.step(y, ts);
   }
 
@@ -131,12 +96,13 @@ describe("IMMFilter", () => {
     const imm = new IMMFilter({ R: 0.2, Q: 0.001 });
     const initialPi = imm.Pi.map((r: number[]) => [...r]);
     expect(imm.mean()).toEqual([null, null]);
+    expect(imm.correctedMean()).toEqual([null, null]);
     expect(() => imm.predict(1000)).toThrow("No KF instance");
     expect(() => imm.step(20, 1000)).toThrow("No KF instance");
     expect(imm.Pi).toEqual(initialPi);
   });
 
-  it("validates constructor parameters", () => {
+  it("validates constructor parameters including fastQFactor >= 1 and Pi bounds", () => {
     expect(() => new IMMFilter({ R: 0.2, Q: 0.001, tauSlow: 0 })).toThrow(
       TypeError
     );
@@ -146,9 +112,37 @@ describe("IMMFilter", () => {
     expect(() => new IMMFilter({ R: 0.2, Q: 0.001, fastQFactor: 0 })).toThrow(
       TypeError
     );
+    expect(() => new IMMFilter({ R: 0.2, Q: 0.001, fastQFactor: 0.5 })).toThrow(
+      TypeError
+    );
     expect(() => new IMMFilter({ R: 0.2, Q: 0.001, fastQFactor: NaN })).toThrow(
       TypeError
     );
+    expect(
+      () => new IMMFilter({ R: 0.2, Q: 10, fastQFactor: 1e308 })
+    ).toThrow(TypeError);
+    expect(
+      () =>
+        new IMMFilter({
+          R: 0.2,
+          Q: 0.001,
+          Pi: [
+            [1.2, -0.2],
+            [0.1, 0.9],
+          ],
+        })
+    ).toThrow(TypeError);
+    expect(
+      () =>
+        new IMMFilter({
+          R: 0.2,
+          Q: 0.001,
+          Pi: [
+            [0.8, 0.5],
+            [0.1, 0.9],
+          ],
+        })
+    ).toThrow(TypeError);
   });
 
   it("initializes with fast mode active (mu = [0, 1])", () => {
@@ -156,11 +150,12 @@ describe("IMMFilter", () => {
     imm.init(21.5, 1000);
     expect(imm.mu).toEqual([0, 1]);
     expect(imm.mean()).toEqual([21.5, 0]);
+    expect(imm.correctedMean()).toEqual([21.5, 0]);
     expect(imm.correctTS).toBe(1000);
     expect(imm.stateTS).toBe(1000);
   });
 
-  it("performs exact 2-mode IMM mixing including spread-of-the-means covariance", () => {
+  it("performs exact 2-mode IMM mixing for BOTH slow and fast modes including spread-of-the-means", () => {
     const Pi: TransitionMatrix = [
       [0.9, 0.1],
       [0.2, 0.8],
@@ -183,46 +178,58 @@ describe("IMMFilter", () => {
     imm.kfFast.setPreviousCorrected(m1, P1);
 
     const muPrior = [0.9 * 0.6 + 0.2 * 0.4, 0.1 * 0.6 + 0.8 * 0.4];
-    const wSlow = [(0.9 * 0.6) / muPrior[0], (0.2 * 0.4) / muPrior[0]];
-    const expectedMean0 = [
-      wSlow[0] * 20 + wSlow[1] * 18,
-      wSlow[0] * 0.05 + wSlow[1] * 0.2,
+    const weights = [
+      [(0.9 * 0.6) / muPrior[0], (0.2 * 0.4) / muPrior[0]],
+      [(0.1 * 0.6) / muPrior[1], (0.8 * 0.4) / muPrior[1]],
     ];
-    const d0 = [20 - expectedMean0[0], 0.05 - expectedMean0[1]];
-    const d1 = [18 - expectedMean0[0], 0.2 - expectedMean0[1]];
-    const expectedP00 =
-      wSlow[0] * (P0[0][0] + d0[0] * d0[0]) +
-      wSlow[1] * (P1[0][0] + d1[0] * d1[0]);
-    const expectedP01 =
-      wSlow[0] * (P0[0][1] + d0[0] * d0[1]) +
-      wSlow[1] * (P1[0][1] + d1[0] * d1[1]);
-    const expectedP11 =
-      wSlow[0] * (P0[1][1] + d0[1] * d0[1]) +
-      wSlow[1] * (P1[1][1] + d1[1] * d1[1]);
 
-    const origPredict = imm.kfSlow.predict.bind(imm.kfSlow);
-    let capturedMean: number[][] = [];
-    let capturedCov: number[][] = [];
-    jest.spyOn(imm.kfSlow, "predict").mockImplementation((ts) => {
-      capturedMean = imm.kfSlow.previousCorrected!.mean.map((r: number[]) => [...r]);
-      capturedCov = imm.kfSlow.previousCorrected!.covariance.map((r: number[]) => [...r]);
-      return origPredict(ts);
+    const expected = weights.map((w) => {
+      const mx0 = w[0] * m0[0][0] + w[1] * m1[0][0];
+      const mx1 = w[0] * m0[1][0] + w[1] * m1[1][0];
+      const d0 = [m0[0][0] - mx0, m0[1][0] - mx1];
+      const d1 = [m1[0][0] - mx0, m1[1][0] - mx1];
+      const p00 =
+        w[0] * (P0[0][0] + d0[0] * d0[0]) + w[1] * (P1[0][0] + d1[0] * d1[0]);
+      const p01 =
+        w[0] * (P0[0][1] + d0[0] * d0[1]) + w[1] * (P1[0][1] + d1[0] * d1[1]);
+      const p11 =
+        w[0] * (P0[1][1] + d0[1] * d0[1]) + w[1] * (P1[1][1] + d1[1] * d1[1]);
+      return { mean: [mx0, mx1], p00, p01, p11 };
+    });
+
+    const capturedMeans: number[][][] = [];
+    const capturedCovs: number[][][] = [];
+    [imm.kfSlow, imm.kfFast].forEach((kf, j) => {
+      const origPredict = kf.predict.bind(kf);
+      jest.spyOn(kf, "predict").mockImplementation((ts) => {
+        capturedMeans[j] = kf.previousCorrected!.mean.map((r: number[]) => [
+          ...r,
+        ]);
+        capturedCovs[j] = kf.previousCorrected!.covariance.map(
+          (r: number[]) => [...r]
+        );
+        return origPredict(ts);
+      });
     });
 
     imm.step(17.9, 60000);
 
-    expect(capturedMean[0][0]).toBeCloseTo(expectedMean0[0], 10);
-    expect(capturedMean[1][0]).toBeCloseTo(expectedMean0[1], 10);
-    expect(capturedCov[0][0]).toBeCloseTo(expectedP00, 10);
-    expect(capturedCov[0][1]).toBeCloseTo(expectedP01, 10);
-    expect(capturedCov[1][0]).toBeCloseTo(expectedP01, 10);
-    expect(capturedCov[1][1]).toBeCloseTo(expectedP11, 10);
-    expect(capturedCov[0][0]).toBeGreaterThan(
-      wSlow[0] * P0[0][0] + wSlow[1] * P1[0][0]
-    );
+    for (let j = 0; j < 2; j++) {
+      const w = weights[j];
+      const exp = expected[j];
+      expect(capturedMeans[j][0][0]).toBeCloseTo(exp.mean[0], 10);
+      expect(capturedMeans[j][1][0]).toBeCloseTo(exp.mean[1], 10);
+      expect(capturedCovs[j][0][0]).toBeCloseTo(exp.p00, 10);
+      expect(capturedCovs[j][0][1]).toBeCloseTo(exp.p01, 10);
+      expect(capturedCovs[j][1][0]).toBeCloseTo(exp.p01, 10);
+      expect(capturedCovs[j][1][1]).toBeCloseTo(exp.p11, 10);
+      expect(capturedCovs[j][0][0]).toBeGreaterThan(
+        w[0] * P0[0][0] + w[1] * P1[0][0]
+      );
+    }
   });
 
-  it("predict-only ticks extrapolate without mutating previousCorrected, mu, correctTS, or future step()", () => {
+  it("predict-only ticks extrapolate without mutating correctedMean(), previousCorrected, mu, correctTS, or future step()", () => {
     const immA = new IMMFilter({ R: 0.2, Q: 0.001 });
     const immB = new IMMFilter({ R: 0.2, Q: 0.001 });
     immA.init(20, 0);
@@ -235,16 +242,21 @@ describe("IMMFilter", () => {
       immB.step(val, ts);
     }
 
-    const prevSlowMean = immA.kfSlow.previousCorrected!.mean.map((r: number[]) => [...r]);
-    const prevSlowCov = immA.kfSlow.previousCorrected!.covariance.map((r: number[]) => [
-      ...r,
-    ]);
-    const prevFastMean = immA.kfFast.previousCorrected!.mean.map((r: number[]) => [...r]);
-    const prevFastCov = immA.kfFast.previousCorrected!.covariance.map((r: number[]) => [
-      ...r,
-    ]);
+    const prevSlowMean = immA.kfSlow.previousCorrected!.mean.map(
+      (r: number[]) => [...r]
+    );
+    const prevSlowCov = immA.kfSlow.previousCorrected!.covariance.map(
+      (r: number[]) => [...r]
+    );
+    const prevFastMean = immA.kfFast.previousCorrected!.mean.map(
+      (r: number[]) => [...r]
+    );
+    const prevFastCov = immA.kfFast.previousCorrected!.covariance.map(
+      (r: number[]) => [...r]
+    );
     const prevMu = [...immA.mu];
     const prevCorrectTS = immA.correctTS;
+    const prevCorrectedMean = immA.correctedMean();
     const [valBefore] = immA.mean();
 
     immA.predict(330000);
@@ -253,6 +265,7 @@ describe("IMMFilter", () => {
     const [valAfter, rateAfter] = immA.mean();
     expect(rateAfter as number).toBeLessThan(0);
     expect(valAfter as number).toBeLessThan(valBefore as number);
+    expect(immA.correctedMean()).toEqual(prevCorrectedMean);
     expect(immA.kfSlow.previousCorrected!.mean).toEqual(prevSlowMean);
     expect(immA.kfSlow.previousCorrected!.covariance).toEqual(prevSlowCov);
     expect(immA.kfFast.previousCorrected!.mean).toEqual(prevFastMean);
@@ -266,6 +279,51 @@ describe("IMMFilter", () => {
     expect(immA.mean()[0]).toBeCloseTo(immB.mean()[0] as number, 12);
     expect(immA.mean()[1]).toBeCloseTo(immB.mean()[1] as number, 12);
     expect(immA.mu[0]).toBeCloseTo(immB.mu[0], 12);
+  });
+
+  it("keeps mu locked (does not teleport to [0.5, 0.5]) on dt === 0 after mode collapse", () => {
+    const imm = new IMMFilter({ R: 0.2, Q: 0.001, fastQFactor: 10 });
+    imm.init(20, 0);
+    for (let m = 1; m <= 20; m++) {
+      imm.step(20, m * 60000);
+    }
+    // DS18B20 power-on-reset glitch collapses mu to [0, 1]
+    const spikeTs = 21 * 60000;
+    imm.step(85, spikeTs);
+    expect(imm.mu).toEqual([0, 1]);
+
+    // Same-timestamp packet (dt === 0, Pi = I): joint log-space Bayes keeps mu = [0, 1]
+    imm.step(20, spikeTs);
+    expect(imm.mu).toEqual([0, 1]);
+  });
+
+  it("rolls back both KFs and IMM state transactionally if a mode throws during step()", () => {
+    const imm = new IMMFilter({ R: 0.2, Q: 0.001, fastQFactor: 10 });
+    imm.init(20, 0);
+    imm.step(20.1, 60000);
+
+    const snapSlowMean = imm.kfSlow.previousCorrected!.mean.map(
+      (r: number[]) => [...r]
+    );
+    const snapFastMean = imm.kfFast.previousCorrected!.mean.map(
+      (r: number[]) => [...r]
+    );
+    const snapSlowTS = imm.kfSlow.correctTS;
+    const snapFastTS = imm.kfFast.correctTS;
+    const snapMu = [...imm.mu];
+    const snapImmTS = imm.correctTS;
+
+    jest.spyOn(imm.kfFast, "correct").mockImplementationOnce(() => {
+      throw new RangeError("simulated fast mode failure");
+    });
+
+    expect(() => imm.step(20.2, 120000)).toThrow("simulated fast mode failure");
+    expect(imm.kfSlow.previousCorrected!.mean).toEqual(snapSlowMean);
+    expect(imm.kfFast.previousCorrected!.mean).toEqual(snapFastMean);
+    expect(imm.kfSlow.correctTS).toBe(snapSlowTS);
+    expect(imm.kfFast.correctTS).toBe(snapFastTS);
+    expect(imm.mu).toEqual(snapMu);
+    expect(imm.correctTS).toBe(snapImmTS);
   });
 
   it("handles dt <= 0, initTs = 0, R === 0, non-finite inputs, and zero muPrior", () => {
@@ -310,7 +368,7 @@ describe("IMMFilter", () => {
     expect(zeroImm.mu).toEqual([0.5, 0.5]);
   });
 
-  it("scales Pi via exact 2-state CTMC exp(Q * dt)", () => {
+  it("scales Pi via exact 2-state CTMC exp(Q * dt) including subnormal tau, Infinity dt, and tiny dt", () => {
     expect(transitionMatrix(0)).toEqual([
       [1, 0],
       [0, 1],
@@ -320,12 +378,30 @@ describe("IMMFilter", () => {
     expect(pi60[0][0]).toBeCloseTo(0.9958, 3);
     expect(pi60[1][1]).toBeCloseTo(0.967, 3);
 
-    const piHuge = transitionMatrix(1e6, DEFAULT_TAU_SLOW, DEFAULT_TAU_FAST);
     const statSlow = DEFAULT_TAU_SLOW / (DEFAULT_TAU_SLOW + DEFAULT_TAU_FAST);
     const statFast = DEFAULT_TAU_FAST / (DEFAULT_TAU_SLOW + DEFAULT_TAU_FAST);
+    const piHuge = transitionMatrix(1e6, DEFAULT_TAU_SLOW, DEFAULT_TAU_FAST);
     expect(piHuge[0][0]).toBeCloseTo(statSlow, 4);
     expect(piHuge[1][0]).toBeCloseTo(statSlow, 4);
     expect(piHuge[1][1]).toBeCloseTo(statFast, 4);
+
+    // dt = Infinity -> stationary distribution (not identity)
+    const piInf = transitionMatrix(Infinity, DEFAULT_TAU_SLOW, DEFAULT_TAU_FAST);
+    expect(piInf[0][0]).toBeCloseTo(statSlow, 12);
+    expect(piInf[1][0]).toBeCloseTo(statSlow, 12);
+    expect(piInf[1][1]).toBeCloseTo(statFast, 12);
+
+    // Tiny dt preserves positive off-diagonal probability via expm1
+    const piTiny = transitionMatrix(1e-13, DEFAULT_TAU_SLOW, DEFAULT_TAU_FAST);
+    expect(piTiny[0][1]).toBeGreaterThan(0);
+    expect(piTiny[0][0] + piTiny[0][1]).toBeCloseTo(1, 12);
+
+    // Subnormal tau does not produce NaN
+    const piSub = transitionMatrix(60, 1e-310, 1800);
+    expect(Number.isFinite(piSub[0][0])).toBe(true);
+    expect(Number.isFinite(piSub[0][1])).toBe(true);
+    expect(Number.isFinite(piSub[1][0])).toBe(true);
+    expect(Number.isFinite(piSub[1][1])).toBe(true);
 
     expect(() => transitionMatrix(60, 0, DEFAULT_TAU_FAST)).toThrow(TypeError);
     expect(() => transitionMatrix(60, DEFAULT_TAU_SLOW, -5)).toThrow(TypeError);
@@ -349,7 +425,7 @@ describe("IMMFilter", () => {
     }
   });
 
-  it("adapts quickly during a synthetic 60s indoor transient and returns to slow mode", () => {
+  it("settles into slow mode, adapts quickly during a synthetic 60s indoor transient, and returns to slow mode", () => {
     let seed = 42;
     const randn = () => {
       seed = (seed * 1664525 + 1013904223) >>> 0;
@@ -362,6 +438,7 @@ describe("IMMFilter", () => {
     const imm = new IMMFilter({ R: 0.2, Q: 0.001, fastQFactor: 10 });
     imm.init(20 + 0.2 * randn(), 0);
     let maxFastMu = 0;
+    let slowMuBeforeTransient = 0;
 
     for (let m = 1; m <= 180; m++) {
       let truth = 20;
@@ -369,6 +446,9 @@ describe("IMMFilter", () => {
       else if (m > 75 && m <= 120) truth = 17.75 + 0.05 * (m - 75);
       imm.step(truth + 0.2 * randn(), m * 60000);
 
+      if (m === 60) {
+        slowMuBeforeTransient = imm.mu[0];
+      }
       if (m >= 60 && m <= 85) {
         maxFastMu = Math.max(maxFastMu, imm.mu[1]);
       }
@@ -381,6 +461,7 @@ describe("IMMFilter", () => {
       }
     }
 
+    expect(slowMuBeforeTransient).toBeGreaterThan(0.5);
     expect(maxFastMu).toBeGreaterThan(0.8);
     expect(imm.mu[0]).toBeGreaterThan(0.7);
   });

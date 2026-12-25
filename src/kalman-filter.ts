@@ -1,11 +1,44 @@
 import KalmanClass from "kalman-filter/lib/kalman-filter";
-import { add, subtract as sub, matMul, invert, transpose } from "simple-linalg";
 import StateType from "kalman-filter/lib/state";
 
 require("kalman-filter"); // must be required to init default models
 
 const MIN_POSITIVE_COV = 1e-150;
 const INIT_RATE_STDEV = 0.2; // °C/min (12 °C/h)
+
+/**
+ * Enforce finiteness, symmetry, subnormal floor, and Cauchy-Schwarz PSD bounds on a 2x2 covariance matrix.
+ */
+export function sanitizeCovariance2x2(
+  cov: number[][]
+): [[number, number], [number, number]] {
+  const c00 = cov[0][0];
+  const c01 = cov[0][1];
+  const c10 = cov[1][0];
+  const c11 = cov[1][1];
+  if (
+    !Number.isFinite(c00) ||
+    !Number.isFinite(c01) ||
+    !Number.isFinite(c10) ||
+    !Number.isFinite(c11)
+  ) {
+    throw new RangeError("Non-finite covariance");
+  }
+  const p00 = c00 >= MIN_POSITIVE_COV ? c00 : 0;
+  const p11 = c11 >= MIN_POSITIVE_COV ? c11 : 0;
+  let off = 0.5 * (c01 + c10);
+  const prod = p00 * p11;
+  const maxOff = Number.isFinite(prod)
+    ? Math.sqrt(prod)
+    : Math.sqrt(p00) * Math.sqrt(p11);
+  if (Math.abs(off) > maxOff) {
+    off = off < 0 ? -maxOff : maxOff;
+  }
+  return [
+    [p00, off],
+    [off, p11],
+  ];
+}
 
 export class KalmanFilter {
   kf: KalmanClass | undefined;
@@ -38,7 +71,14 @@ export class KalmanFilter {
   nis: number | null = null;
 
   constructor(R: number, Q: number) {
-    if (!Number.isFinite(R) || R < 0 || !Number.isFinite(Q) || Q < 0) {
+    if (
+      !Number.isFinite(R) ||
+      R < 0 ||
+      !Number.isFinite(R * R) ||
+      !Number.isFinite(Q) ||
+      Q < 0 ||
+      !Number.isFinite(Q * Q)
+    ) {
       throw new TypeError("R and Q must be finite non-negative numbers");
     }
     this.R = R;
@@ -47,7 +87,7 @@ export class KalmanFilter {
 
   /** Backward-compatible timestamp getter (in milliseconds) */
   get lastTS(): number {
-    return this.previousCorrected ? this.correctTS : -1;
+    return this.kf && this.previousCorrected ? this.correctTS : -1;
   }
 
   /**
@@ -111,9 +151,15 @@ export class KalmanFilter {
    * Replace previousCorrected state (used by IMM mixing).
    */
   setPreviousCorrected(mean: number[][], covariance: number[][]) {
+    const m0 = mean[0][0];
+    const m1 = mean[1][0];
+    if (!Number.isFinite(m0) || !Number.isFinite(m1)) {
+      throw new RangeError("Non-finite mean");
+    }
+    const sanitizedCov = sanitizeCovariance2x2(covariance);
     this.previousCorrected = new StateType({
-      mean,
-      covariance,
+      mean: [[m0], [m1]],
+      covariance: sanitizedCov,
       index: this.previousCorrected ? this.previousCorrected.index : -1,
     });
   }
@@ -128,18 +174,37 @@ export class KalmanFilter {
     if (!Number.isFinite(ts)) {
       throw new TypeError("ts must be a finite number");
     }
-    const rawSteptime = (ts - this.correctTS) / 1000;
-    const steptime = rawSteptime > 0 ? rawSteptime : 0;
+    const rawDiff = ts - this.correctTS;
+    if (!Number.isFinite(rawDiff)) {
+      throw new RangeError("Timestamp delta overflow");
+    }
+    const steptime = rawDiff > 0 ? rawDiff / 1000 : 0;
+    const dTmin = steptime / 60;
+    if (!Number.isFinite((this.Q ** 2 * dTmin ** 3) / 3)) {
+      throw new RangeError("Process noise overflow");
+    }
+
     const predicted = this.kf.predict({
       previousCorrected: this.previousCorrected,
       steptime,
     });
-    this.state = predicted;
+    const pMean0 = predicted.mean[0][0];
+    const pMean1 = predicted.mean[1][0];
+    if (!Number.isFinite(pMean0) || !Number.isFinite(pMean1)) {
+      throw new RangeError("Kalman prediction overflow");
+    }
+    const sanitizedCov = sanitizeCovariance2x2(predicted.covariance);
+    this.state = new StateType({
+      mean: [[pMean0], [pMean1]],
+      covariance: sanitizedCov,
+      index: predicted.index,
+    });
     this.stateTS = Math.max(ts, this.correctTS);
   }
 
   /**
-   * Correct predicted state with a new measurement at timestamp `ts` (ms).
+   * Correct predicted state with a new measurement at timestamp `ts` (ms)
+   * using exact cancellation-free 2x2 Joseph-equivalent posterior covariance.
    */
   correct(value: number, ts: number) {
     if (!this.kf) throw new Error("No KF instance");
@@ -148,87 +213,87 @@ export class KalmanFilter {
       throw new TypeError("value and ts must be finite numbers");
     }
 
-    /** aka H ([[1,0]] here) */
-    const stateProjection = this.kf.getValue(
-      this.kf.observation.stateProjection
-    );
-    const predictedObservation = this.kf.getPredictedObservation({
-      stateProjection,
-      opts: { predicted: this.state },
-    });
+    const x0 = this.state.mean[0][0];
+    const x1 = this.state.mean[1][0];
+    const p00 = this.state.covariance[0][0];
+    const p01 = this.state.covariance[0][1];
+    const p11 = this.state.covariance[1][1];
+    const rVar = this.R * this.R;
 
-    /** ν (nu) */
-    const innovation = sub([[value]], predictedObservation);
-    const nu = innovation[0][0];
+    const nu = value - x0;
+    if (!Number.isFinite(nu)) {
+      throw new RangeError("Innovation overflow");
+    }
 
-    const R = this.kf.observation.covariance;
-
-    /** S = H · P · Hᵀ + R */
-    const S = add(
-      matMul(
-        matMul(stateProjection, this.state.covariance),
-        transpose(stateProjection)
-      ),
-      R
-    );
+    const sVal = p00 + rVar;
+    if (!Number.isFinite(sVal)) {
+      throw new RangeError("Innovation covariance overflow");
+    }
 
     const log2Pi = Math.log(2 * Math.PI);
-    const sVal = S[0][0];
-    const S_inv =
-      Number.isFinite(sVal) && sVal > MIN_POSITIVE_COV ? invert(S) : null;
-
     let corrected: StateType;
-    if (!S_inv) {
-      // Singular innovation covariance (e.g., R === 0 and P[0][0] === 0)
-      this.innovation = nu;
-      this.nis = nu === 0 ? 0 : Number.POSITIVE_INFINITY;
-      this.logL =
+    let nextInnovation: number;
+    let nextNis: number;
+    let nextLogL: number;
+
+    if (sVal <= MIN_POSITIVE_COV) {
+      // Truly singular innovation covariance (e.g., R === 0 and P[0][0] === 0)
+      nextInnovation = nu;
+      nextNis = nu === 0 ? 0 : Number.POSITIVE_INFINITY;
+      nextLogL =
         nu === 0
           ? -0.5 * (log2Pi + Math.log(Number.MIN_VALUE))
           : Number.NEGATIVE_INFINITY;
       corrected = new StateType({
-        mean: this.state.mean,
-        covariance: this.state.covariance,
-        index: (this.state.index ?? 0) + 1,
+        mean: [[x0], [x1]],
+        covariance: sanitizeCovariance2x2(this.state.covariance),
+        index: this.state.index,
       });
     } else {
-      /**
-       * NIS = innovationᵀ·inv(S)·innovation — squared Mahalanobis distance
-       */
-      const nis = matMul(matMul(transpose(innovation), S_inv), innovation)[0][0];
-      const detS = Math.max(sVal, Number.MIN_VALUE); // 1x1 matrix
-      const logDetS = Math.log(detS);
-      const logLikelihood = -0.5 * (nis + log2Pi + logDetS);
+      const k0 = p00 / sVal;
+      const k1 = p01 / sVal;
+      const x0Post = x0 + k0 * nu;
+      const x1Post = x1 + k1 * nu;
+      if (!Number.isFinite(x0Post) || !Number.isFinite(x1Post)) {
+        throw new RangeError("Kalman state overflow");
+      }
 
-      this.innovation = nu;
-      this.logL = Number.isFinite(logLikelihood)
+      // Cancellation-free 2x2 posterior covariance (avoids (1 - p00 / S) loss of precision)
+      const c00 = k0 * rVar;
+      const c01 = k1 * rVar;
+      const detP = p00 * p11 - p01 * p01;
+      const p11R = p11 * rVar;
+      const c11 =
+        Number.isFinite(detP) && Number.isFinite(p11R)
+          ? (Math.max(0, detP) + p11R) / sVal
+          : Math.max(0, p11 - k1 * p01);
+      const sanitizedCov = sanitizeCovariance2x2([
+        [c00, c01],
+        [c01, c11],
+      ]);
+
+      const z = nu / Math.sqrt(sVal);
+      const rawNis = z * z;
+      nextInnovation = nu;
+      nextNis = Number.isNaN(rawNis) ? Number.POSITIVE_INFINITY : rawNis;
+      const logDetS = Math.log(Math.max(sVal, Number.MIN_VALUE));
+      const logLikelihood = Number.isFinite(rawNis)
+        ? -0.5 * (rawNis + log2Pi + logDetS)
+        : Number.NEGATIVE_INFINITY;
+      nextLogL = Number.isFinite(logLikelihood)
         ? logLikelihood
         : Number.NEGATIVE_INFINITY;
-      this.nis = Number.isFinite(nis) ? nis : 0;
 
-      corrected = this.kf.correct({
-        predicted: this.state,
-        observation: [value],
-      });
-
-      // Enforce symmetry, Cauchy-Schwarz, and avoid subnormal (< 1e-150) underflow in p * p
-      const cov = corrected.covariance;
-      const p00 = cov[0][0] >= MIN_POSITIVE_COV ? cov[0][0] : 0;
-      const p11 = cov[1][1] >= MIN_POSITIVE_COV ? cov[1][1] : 0;
-      const maxOff = Math.sqrt(p00 * p11);
-      let off = 0.5 * (cov[0][1] + cov[1][0]);
-      if (Math.abs(off) > maxOff) {
-        off = off < 0 ? -maxOff : maxOff;
-      }
       corrected = new StateType({
-        mean: corrected.mean,
-        covariance: [
-          [p00, off],
-          [off, p11],
-        ],
-        index: corrected.index,
+        mean: [[x0Post], [x1Post]],
+        covariance: sanitizedCov,
+        index: this.state.index,
       });
     }
+
+    this.innovation = nextInnovation;
+    this.nis = nextNis;
+    this.logL = nextLogL;
 
     const effectiveTs = Math.max(ts, this.correctTS);
     this.previousCorrected = corrected;

@@ -84,9 +84,13 @@
         "id": "13e4702f33b4d0a7",
         "type": "kalman-temp",
         "z": "6f7d7db989e06695",
+        "label": "",
         "R": 0.2,
         "Q": 0.001,
         "predictInterval": 60,
+        "lookAhead": 0,
+        "fastQFactor": 10,
+        "topic": "",
         "x": 840,
         "y": 240,
         "wires": [

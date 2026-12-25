@@ -7,6 +7,10 @@
       lookAhead: 0,
       fastQFactor: 10,
     };
+    const MAX_NOISE = 1e6;
+    const MAX_INTERVAL = 86400;
+    const MAX_LOOK_AHEAD = 86400;
+    const MAX_FAST_Q = 1e6;
 
     function isBlank(raw) {
       return (
@@ -37,7 +41,7 @@
           required: true,
           validate: function (v) {
             const n = parseNum(v);
-            return Number.isFinite(n) && n > 0;
+            return Number.isFinite(n) && n > 0 && n <= MAX_NOISE;
           },
         },
         Q: {
@@ -45,7 +49,7 @@
           required: true,
           validate: function (v) {
             const n = parseNum(v);
-            return Number.isFinite(n) && n > 0;
+            return Number.isFinite(n) && n > 0 && n <= MAX_NOISE;
           },
         },
         predictInterval: {
@@ -53,24 +57,25 @@
           required: true,
           validate: function (v) {
             const n = parseNum(v);
-            return Number.isFinite(n) && n >= 1;
+            return Number.isFinite(n) && n >= 1 && n <= MAX_INTERVAL;
           },
         },
         lookAhead: {
           value: DEFAULTS.lookAhead,
           required: true,
           validate: function (v) {
+            if (v === undefined) return true;
             const n = parseNum(v);
-            return Number.isFinite(n) && n >= 0;
+            return Number.isFinite(n) && n >= 0 && n <= MAX_LOOK_AHEAD;
           },
         },
         fastQFactor: {
           value: DEFAULTS.fastQFactor,
-          required: false,
+          required: true,
           validate: function (v) {
-            if (isBlank(v)) return true;
+            if (v === undefined) return true;
             const n = parseNum(v);
-            return Number.isFinite(n) && n > 0;
+            return Number.isFinite(n) && n >= 1 && n <= MAX_FAST_Q;
           },
         },
         topic: { value: "", required: false },
@@ -89,15 +94,16 @@
           }
         });
 
-        // Migration support: if fastQFactor is undefined (upgraded node), set it to 1
-        // and show a notification so the user knows the default changed.
+        // Migration support: populate the input with 1 without mutating `this.fastQFactor`
+        // so Done marks the flow dirty and Cancel leaves the node untouched.
         if (this.fastQFactor === undefined) {
-          this.fastQFactor = 1;
-          $("#node-input-fastQFactor").val(1);
+          $("#node-input-fastQFactor").val("1");
           RED.notify(
             "Fast Q Factor defaulted to 1 for this upgraded node (new nodes use 10)",
             "info"
           );
+        } else if (isBlank(this.fastQFactor)) {
+          $("#node-input-fastQFactor").val(String(DEFAULTS.fastQFactor));
         } else {
           $("#node-input-fastQFactor").val(this.fastQFactor);
         }
@@ -146,8 +152,8 @@
 
   <h3>Inputs</h3>
   <dl class="message-properties">
-    <dt>payload <span class="property-type">number</span></dt>
-    <dd>Measured temperature reading in °C.</dd>
+    <dt>payload <span class="property-type">number | string</span></dt>
+    <dd>Measured temperature reading in °C (finite number or numeric string).</dd>
   </dl>
 
   <h3>Outputs</h3>
@@ -167,11 +173,11 @@
 
   <h3>Configuration</h3>
   <ul>
-    <li><strong>R:</strong> Measurement noise standard deviation (°C, must be &gt; 0).</li>
-    <li><strong>Q:</strong> Process acceleration noise standard deviation (°C/min/√min, must be &gt; 0) — change with caution.</li>
-    <li><strong>Fast Q Factor:</strong> Multiplier applied to Q for the fast IMM mode (must be &gt; 0; default <code>10</code> for new nodes, <code>1</code> for upgraded nodes without this field, which behaves as a single Kalman filter).</li>
-    <li><strong>Predict Interval:</strong> Interval in seconds between extrapolated predictions (must be &ge; 1).</li>
-    <li><strong>Look Ahead:</strong> Time in seconds to predict ahead for output (must be &ge; 0).</li>
+    <li><strong>R:</strong> Measurement noise standard deviation (°C, &gt; 0 and &le; 1000000).</li>
+    <li><strong>Q:</strong> Process acceleration noise standard deviation (°C/min/√min, &gt; 0 and &le; 1000000) — change with caution.</li>
+    <li><strong>Fast Q Factor:</strong> Multiplier applied to Q for the fast IMM mode (&ge; 1 and &le; 1000000; default <code>10</code> for new nodes, <code>1</code> for upgraded nodes without this field, which behaves as a single Kalman filter).</li>
+    <li><strong>Predict Interval:</strong> Interval in seconds between extrapolated predictions (1–86400).</li>
+    <li><strong>Look Ahead:</strong> Time in seconds to predict ahead for output (0–86400).</li>
     <li><strong>Name:</strong> Custom label for the node.</li>
     <li><strong>Topic:</strong> Custom topic for output messages.</li>
   </ul>
@@ -186,9 +192,11 @@
   <p>
     The node displays live status with the filtered temperature, rate, and active
     mode (green = slow/single mode, blue = fast mode; solid dot = measurement
-    update, ring = prediction). If no valid reading arrives for 1 hour, periodic
-    extrapolation pauses automatically with a yellow <em>Stale</em> status until
-    the next reading arrives. Periodic predictions emit cloned messages with a
-    fresh <code>_msgid</code>.
+    update, ring = prediction). Non-numeric payloads pause predictions and show
+    a red <em>Invalid input</em> status until the next valid reading. If no
+    valid reading arrives for 1 hour, periodic extrapolation pauses
+    automatically with a yellow <em>Stale</em> status showing the last corrected
+    temperature, and the filter re-initializes cleanly when readings resume.
+    Periodic predictions emit cloned messages with a fresh <code>_msgid</code>.
   </p>
 </script>

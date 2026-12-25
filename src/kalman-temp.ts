@@ -2,6 +2,10 @@ import { Node, NodeDef, NodeAPI, NodeStatus } from "node-red";
 import { IMMFilter } from "./imm-filter";
 
 export const DEFAULT_MAX_PREDICT_GAP_SEC = 3600; // 1 hour
+export const MAX_PREDICT_INTERVAL_SEC = 86400; // 24 hours (safely below 32-bit setTimeout limit)
+export const MAX_LOOK_AHEAD_SEC = 86400; // 24 hours
+export const MAX_NOISE_PARAM = 1e6;
+export const MAX_FAST_Q_FACTOR = 1e6;
 
 export interface ConfigNumberBounds {
   minExclusive?: number;
@@ -46,13 +50,18 @@ export interface KalmanTempNodeDef extends NodeDef {
   predictInterval?: number | string;
   lookAhead?: number | string;
   fastQFactor?: number | string;
-  maxPredictGap?: number | string;
   topic?: string;
 }
 
 interface Props {
   imm: IMMFilter;
-  lastMsg: Record<string, unknown>;
+  lastMsg: Record<string, unknown> | null;
+}
+
+function nowMs(): number {
+  return typeof globalThis.performance?.now === "function"
+    ? globalThis.performance.now()
+    : Date.now();
 }
 
 function formatStatus(
@@ -86,22 +95,30 @@ const nodeInit = Object.assign(
       RED.nodes.createNode(this, config);
       const node = this;
 
-      const R = parseConfigNumber(config.R, 0.2, { minExclusive: 0 });
-      const Q = parseConfigNumber(config.Q, 0.001, { minExclusive: 0 });
+      const R = parseConfigNumber(config.R, 0.2, {
+        minExclusive: 0,
+        maxInclusive: MAX_NOISE_PARAM,
+      });
+      const Q = parseConfigNumber(config.Q, 0.001, {
+        minExclusive: 0,
+        maxInclusive: MAX_NOISE_PARAM,
+      });
       const intervalMs =
-        parseConfigNumber(config.predictInterval, 60, { minInclusive: 1 }) *
-        1000;
+        parseConfigNumber(config.predictInterval, 60, {
+          minInclusive: 1,
+          maxInclusive: MAX_PREDICT_INTERVAL_SEC,
+        }) * 1000;
       const lookAheadMs =
-        parseConfigNumber(config.lookAhead, 0, { minInclusive: 0 }) * 1000;
+        parseConfigNumber(config.lookAhead, 0, {
+          minInclusive: 0,
+          maxInclusive: MAX_LOOK_AHEAD_SEC,
+        }) * 1000;
       // fastQFactor may be missing on upgraded nodes; default to 1 for backward compatibility
       const fastQFactor = parseConfigNumber(config.fastQFactor, 1, {
-        minExclusive: 0,
+        minInclusive: 1,
+        maxInclusive: MAX_FAST_Q_FACTOR,
       });
-      // 0 disables stale-gap pause
-      const maxPredictGapMs =
-        parseConfigNumber(config.maxPredictGap, DEFAULT_MAX_PREDICT_GAP_SEC, {
-          minInclusive: 0,
-        }) * 1000;
+      const maxPredictGapMs = DEFAULT_MAX_PREDICT_GAP_SEC * 1000;
 
       let props: Props | undefined;
       let timeoutId: NodeJS.Timeout | undefined;
@@ -112,11 +129,35 @@ const nodeInit = Object.assign(
         }
       };
 
+      const clearTimer = () => {
+        if (timeoutId) {
+          clearTimeout(timeoutId);
+          timeoutId = undefined;
+        }
+      };
+
+      const cloneMsg = (raw: Record<string, unknown>): Record<string, unknown> => {
+        if (RED.util && typeof RED.util.cloneMessage === "function") {
+          return RED.util.cloneMessage(raw as any) as unknown as Record<
+            string,
+            unknown
+          >;
+        }
+        try {
+          if (typeof structuredClone === "function") {
+            return structuredClone(raw);
+          }
+        } catch {
+          // Fall back to shallow clone for non-cloneable properties (e.g. req/res)
+        }
+        return { ...raw };
+      };
+
       const emitState = (
         sendNow: number,
         isPrediction: boolean,
         baseMsg: Record<string, unknown>,
-        nodeSend: (msg: any) => void
+        emitFn: (msg: any) => void
       ) => {
         if (!props) return;
         if (isPrediction || lookAheadMs > 0) {
@@ -134,13 +175,7 @@ const nodeInit = Object.assign(
 
         let outMsg: Record<string, unknown>;
         if (isPrediction) {
-          outMsg =
-            RED.util && typeof RED.util.cloneMessage === "function"
-              ? (RED.util.cloneMessage(baseMsg as any) as Record<
-                  string,
-                  unknown
-                >)
-              : { ...baseMsg };
+          outMsg = cloneMsg(baseMsg);
           if (RED.util && typeof RED.util.generateId === "function") {
             outMsg._msgid = RED.util.generateId();
           } else {
@@ -164,35 +199,43 @@ const nodeInit = Object.assign(
             isPrediction
           )
         );
-        nodeSend([outMsg]);
+        emitFn([outMsg]);
       };
 
-      const schedulePrediction = (nodeSend: (msg: any) => void) => {
-        if (timeoutId) {
-          clearTimeout(timeoutId);
-          timeoutId = undefined;
-        }
+      const schedulePrediction = () => {
+        clearTimer();
         timeoutId = setTimeout(() => {
           timeoutId = undefined;
-          if (!props) return;
-          const now = Date.now();
-          if (
-            maxPredictGapMs > 0 &&
-            now - props.imm.correctTS >= maxPredictGapMs
-          ) {
-            const [lastTemp] = props.imm.mean();
+          try {
+            if (!props) return;
+            const now = nowMs();
+            if (now - props.imm.correctTS >= maxPredictGapMs) {
+              const [lastTemp] = props.imm.correctedMean();
+              props.lastMsg = null;
+              setStatus({
+                fill: "yellow",
+                shape: "ring",
+                text:
+                  lastTemp !== null && Number.isFinite(lastTemp)
+                    ? `Stale (last ${lastTemp.toFixed(2)} °C)`
+                    : "Stale",
+              });
+              return;
+            }
+            if (!props.lastMsg) return;
+            emitState(now, true, props.lastMsg, (m) => node.send(m));
+            schedulePrediction();
+          } catch (err) {
+            clearTimer();
             setStatus({
-              fill: "yellow",
-              shape: "ring",
-              text:
-                lastTemp !== null
-                  ? `Stale (last ${lastTemp.toFixed(2)} °C)`
-                  : "Stale",
+              fill: "red",
+              shape: "dot",
+              text: "Prediction error",
             });
-            return;
+            if (typeof node.error === "function") {
+              node.error(err);
+            }
           }
-          emitState(now, true, props.lastMsg, nodeSend);
-          schedulePrediction(nodeSend);
         }, intervalMs);
       };
 
@@ -203,6 +246,7 @@ const nodeInit = Object.assign(
           (typeof raw === "string" && raw.trim() !== "");
         const pv = isNumericInput ? Number(raw) : NaN;
         if (!Number.isFinite(pv)) {
+          clearTimer();
           node.warn("Input must be a valid number.");
           setStatus({ fill: "red", shape: "dot", text: "Invalid input" });
           if (done) done();
@@ -216,27 +260,34 @@ const nodeInit = Object.assign(
             (node.send as any).apply(node, args);
           };
 
-        const now = Date.now();
-        const msgRecord = msg as unknown as Record<string, unknown>;
-        if (!props) {
-          const imm = new IMMFilter({ R, Q, fastQFactor });
-          imm.init(pv, now);
-          props = { imm, lastMsg: msgRecord };
-        } else {
-          props.lastMsg = msgRecord;
-          props.imm.step(pv, now);
-        }
+        try {
+          const now = nowMs();
+          const msgRecord = msg as unknown as Record<string, unknown>;
+          if (!props || now - props.imm.correctTS >= maxPredictGapMs) {
+            const imm = new IMMFilter({ R, Q, fastQFactor });
+            imm.init(pv, now);
+            props = { imm, lastMsg: cloneMsg(msgRecord) };
+          } else {
+            props.imm.step(pv, now);
+            props.lastMsg = cloneMsg(msgRecord);
+          }
 
-        emitState(now, false, msgRecord, nodeSend);
-        schedulePrediction(nodeSend);
-        if (done) done();
+          emitState(now, false, msgRecord, nodeSend);
+          schedulePrediction();
+          if (done) done();
+        } catch (err) {
+          clearTimer();
+          setStatus({ fill: "red", shape: "dot", text: "Filter error" });
+          if (done) {
+            done(err as Error);
+          } else if (typeof node.error === "function") {
+            node.error(err, msg);
+          }
+        }
       });
 
       node.on("close", () => {
-        if (timeoutId) {
-          clearTimeout(timeoutId);
-          timeoutId = undefined;
-        }
+        clearTimer();
         props = undefined;
         setStatus({});
       });
@@ -246,6 +297,10 @@ const nodeInit = Object.assign(
   },
   {
     DEFAULT_MAX_PREDICT_GAP_SEC,
+    MAX_PREDICT_INTERVAL_SEC,
+    MAX_LOOK_AHEAD_SEC,
+    MAX_NOISE_PARAM,
+    MAX_FAST_Q_FACTOR,
     parseConfigNumber,
   }
 );

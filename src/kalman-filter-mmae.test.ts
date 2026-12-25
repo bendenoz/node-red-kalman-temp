@@ -1,5 +1,5 @@
 import { KalmanFilter } from "./kalman-filter";
-import { IMMFilter, transitionMatrix } from "./imm-filter";
+import { IMMFilter } from "./imm-filter";
 import fs from "fs";
 import testData2 from "../fixtures/test-data-2.json";
 
@@ -76,28 +76,9 @@ describe("KalmanFilter / MMAE / IMM MAE comparison", () => {
       mu = w.map((wi) => wi / muSum);
       weights.push([...mu]);
 
-      // Compute IMM 1-step-ahead prediction before calling step()
-      const dt = Math.max(0, (ts - imm.correctTS) / 1000);
-      const piImm = transitionMatrix(dt, imm.tauSlow, imm.tauFast);
-      const muPriorImm = [
-        piImm[0][0] * imm.mu[0] + piImm[1][0] * imm.mu[1],
-        piImm[0][1] * imm.mu[0] + piImm[1][1] * imm.mu[1],
-      ];
-      const s0 = imm.kfSlow.previousCorrected!;
-      const s1 = imm.kfFast.previousCorrected!;
-      let immOneStep = 0;
-      for (let j = 0; j < 2; j++) {
-        const cj = muPriorImm[j];
-        const mw = [
-          (piImm[0][j] * imm.mu[0]) / cj,
-          (piImm[1][j] * imm.mu[1]) / cj,
-        ];
-        const mx0 = mw[0] * s0.mean[0][0] + mw[1] * s1.mean[0][0];
-        const mx1 = mw[0] * s0.mean[1][0] + mw[1] * s1.mean[1][0];
-        immOneStep += muPriorImm[j] * (mx0 + mx1 * (dt / 60));
-      }
-      immPreds.push(immOneStep);
-
+      // True IMM 1-step-ahead prediction via imm.predict(ts)
+      imm.predict(ts);
+      immPreds.push(imm.mean()[0] ?? 0);
       imm.step(data.field5, ts);
     });
 

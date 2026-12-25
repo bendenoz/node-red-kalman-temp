@@ -33,8 +33,9 @@ jobs:
           test -f dist/kalman-temp.html
           test -f dist/imm-filter.js
           test -f dist/kalman-filter.js
-          test ! -f dist/kalman-temp.test.js
-          test ! -f dist/imm-filter.test.js
-          test ! -f dist/kalman-filter.test.js
-          test ! -f dist/3R2C-filter.test.js
-          node -e "const fn = require('./dist/kalman-temp.js'); if (typeof fn !== 'function') throw new Error('Expected node initializer function');"
+          test -z "$(find dist -name '*.test.js' -o -name '*.spec.js')"
+          node -e "const fn = require('./dist/kalman-temp.js'); if (typeof fn !== 'function') throw new Error('Expected node initializer function'); let registered; fn({ nodes: { createNode() {}, registerType(name, ctor) { registered = [name, typeof ctor]; } } }); if (!registered || registered[0] !== 'kalman-temp' || registered[1] !== 'function') throw new Error('Unexpected registration: ' + JSON.stringify(registered));"
+      - name: Verify npm pack contents
+        run: |
+          PACK_JSON="$(npm pack --dry-run --json --ignore-scripts)"
+          node -e "const data = JSON.parse(process.argv[1]); const pkg = Array.isArray(data) ? data[0] : Object.values(data)[0]; const files = new Set(pkg.files.map((f) => f.path)); for (const req of ['dist/kalman-temp.js', 'dist/kalman-temp.html', 'dist/imm-filter.js', 'dist/kalman-filter.js', 'examples/OpenWeatherMap.json', 'package.json', 'README.md']) { if (!files.has(req)) throw new Error('Missing packed file: ' + req); } if (files.has('kalman-temp.html')) throw new Error('Duplicate root kalman-temp.html must not be packed');" "$PACK_JSON"

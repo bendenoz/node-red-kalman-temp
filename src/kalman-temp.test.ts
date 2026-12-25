@@ -4,8 +4,11 @@ import vm from "vm";
 import {
   KalmanTempNodeDef,
   DEFAULT_MAX_PREDICT_GAP_SEC,
+  MAX_PREDICT_INTERVAL_SEC,
   parseConfigNumber,
 } from "./kalman-temp";
+import { IMMFilter } from "./imm-filter";
+import openWeatherExample from "../examples/OpenWeatherMap.json";
 
 const nodeModule = require("./kalman-temp");
 
@@ -32,6 +35,7 @@ function createHarness(configOverrides: Partial<KalmanTempNodeDef> = {}) {
     }),
     send: jest.fn(),
     warn: jest.fn(),
+    error: jest.fn(),
     status: jest.fn(),
   };
 
@@ -67,7 +71,9 @@ function loadEditorDefinition() {
     path.resolve(__dirname, "../kalman-temp.html"),
     "utf8"
   );
-  const match = html.match(/<script type="text\/javascript">([\s\S]*?)<\/script>/);
+  const match = html.match(
+    /<script type="text\/javascript">([\s\S]*?)<\/script>/
+  );
   if (!match) {
     throw new Error("Could not find editor script in kalman-temp.html");
   }
@@ -103,6 +109,7 @@ function loadEditorDefinition() {
 
 describe("KalmanTempNode", () => {
   afterEach(() => {
+    jest.restoreAllMocks();
     jest.useRealTimers();
   });
 
@@ -115,6 +122,8 @@ describe("KalmanTempNode", () => {
     expect(typeof nodeModule).toBe("function");
     expect(nodeModule.DEFAULT_MAX_PREDICT_GAP_SEC).toBe(3600);
     expect(DEFAULT_MAX_PREDICT_GAP_SEC).toBe(3600);
+    expect(nodeModule.MAX_PREDICT_INTERVAL_SEC).toBe(86400);
+    expect(MAX_PREDICT_INTERVAL_SEC).toBe(86400);
     expect(typeof nodeModule.parseConfigNumber).toBe("function");
     expect(parseConfigNumber("", 0.2, { minExclusive: 0 })).toBe(0.2);
     expect(parseConfigNumber("0", 0.2, { minExclusive: 0 })).toBe(0.2);
@@ -124,7 +133,6 @@ describe("KalmanTempNode", () => {
 
   it("initializes cleanly without double-updating, outputs payload/rate/slowConfidence/topic, sets status, and calls done()", () => {
     jest.useFakeTimers();
-    jest.setSystemTime(new Date("2026-01-01T00:00:00Z"));
     const { node, sendInput, close } = createHarness({ topic: "LivingRoom" });
 
     const { send, done } = sendInput({
@@ -152,13 +160,12 @@ describe("KalmanTempNode", () => {
 
   it("updates filtered temp, rate, slowConfidence, and status over multiple measurements", () => {
     jest.useFakeTimers();
-    jest.setSystemTime(new Date("2026-01-01T00:00:00Z"));
     const { node, sendInput, close } = createHarness();
 
     sendInput({ payload: 20, topic: "room" });
     let lastOut: any;
     for (let i = 1; i <= 30; i++) {
-      jest.setSystemTime(new Date(Date.parse("2026-01-01T00:00:00Z") + i * 60000));
+      jest.advanceTimersByTime(60000);
       const { send, done } = sendInput({ payload: 20, topic: "room" });
       expect(done).toHaveBeenCalledTimes(1);
       lastOut = send.mock.calls[0][0][0];
@@ -209,13 +216,42 @@ describe("KalmanTempNode", () => {
     }
   );
 
-  it("handles string/empty/invalid config fields safely and defaults missing fastQFactor to 1", () => {
+  it("pauses periodic timer on invalid input and keeps red status until next valid reading", () => {
     jest.useFakeTimers();
-    jest.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    const { node, sendInput, close } = createHarness({ predictInterval: 60 });
+
+    sendInput({ payload: 20 });
+    jest.advanceTimersByTime(30000);
+    const bad = sendInput({ payload: "unavailable" });
+    expect(bad.done).toHaveBeenCalledTimes(1);
+    expect(node.status).toHaveBeenLastCalledWith({
+      fill: "red",
+      shape: "dot",
+      text: "Invalid input",
+    });
+
+    // Next timer tick must NOT fire or overwrite red status
+    jest.advanceTimersByTime(180000);
+    expect(node.send).not.toHaveBeenCalled();
+    expect(node.status).toHaveBeenLastCalledWith({
+      fill: "red",
+      shape: "dot",
+      text: "Invalid input",
+    });
+
+    // Valid reading resumes predictions
+    sendInput({ payload: 20.1 });
+    jest.advanceTimersByTime(60000);
+    expect(node.send).toHaveBeenCalledTimes(1);
+    close();
+  });
+
+  it("handles out-of-range/string/empty config fields safely and defaults missing fastQFactor to 1", () => {
+    jest.useFakeTimers();
     const { node, sendInput, close } = createHarness({
       R: "",
       Q: "-5",
-      predictInterval: "0",
+      predictInterval: 9999999, // > 86400 -> falls back to 60s
       lookAhead: "",
       fastQFactor: undefined,
     });
@@ -225,67 +261,117 @@ describe("KalmanTempNode", () => {
     const out = send.mock.calls[0][0][0];
     expect(out.payload).toBeCloseTo(22.5, 10);
     expect(out.rate).toBe(0);
-    // Single-mode (fastQFactor=1) shows green status without "slow"/"fast" tag
     const statusCall = node.status.mock.calls[0][0];
     expect(statusCall.fill).toBe("green");
     expect(statusCall.text).not.toContain("slow");
     expect(statusCall.text).not.toContain("fast");
+
+    // Verify predictInterval fell back to 60s (not 1ms overflow flood)
+    jest.advanceTimersByTime(60000);
+    expect(node.send).toHaveBeenCalledTimes(1);
     close();
+
+    // fastQFactor < 1 falls back to 1 (single-mode green status without mode tag)
+    const h2 = createHarness({ fastQFactor: 0.5 });
+    h2.sendInput({ payload: 21 });
+    expect(h2.node.status.mock.calls[0][0].fill).toBe("green");
+    expect(h2.node.status.mock.calls[0][0].text).not.toContain("fast");
+    h2.close();
   });
 
-  it("emits periodic predictions with fresh _msgid, honors lookAhead, pauses after maxPredictGap, and resumes on next reading", () => {
+  it("emits periodic predictions via node.send (not captured send), honors lookAhead, isolates nested mutation, pauses at 1h showing correctedMean, and resets on reconnect", () => {
     jest.useFakeTimers();
-    jest.setSystemTime(new Date("2026-01-01T00:00:00Z"));
     const { node, sendInput, close } = createHarness({
-      predictInterval: 60,
+      predictInterval: 600, // 10 min
       lookAhead: 120,
-      maxPredictGap: 150,
     });
 
     const r1 = sendInput({ _msgid: "m1", payload: 20, topic: "t" });
-    jest.advanceTimersByTime(60000);
-    sendInput({ _msgid: "m2", payload: 21, topic: "t" });
-    const latestSend = r1.send;
+    expect(r1.send).toHaveBeenCalledTimes(1);
 
-    // Input m2 emits directly; advancing 60s triggers periodic prediction using m2's nodeSend
-    const r2 = sendInput({ _msgid: "m2b", payload: 22, topic: "t" });
+    jest.advanceTimersByTime(600000); // t=10m
+    expect(node.send).toHaveBeenCalledTimes(1);
+    expect(r1.send).toHaveBeenCalledTimes(1); // captured send NOT reused after done()
+
+    const nestedMsg = {
+      _msgid: "m2",
+      payload: 22,
+      topic: "t",
+      meta: { tags: ["orig"], count: 0 },
+    };
+    const r2 = sendInput(nestedMsg);
     expect(r2.send).toHaveBeenCalledTimes(1);
     const directOut = r2.send.mock.calls[0][0][0];
-    expect(directOut.payload).toBeGreaterThan(20); // lookAhead extrapolates upward
+    // Mutate nested object on direct output (simulates downstream Function node)
+    directOut.meta.tags.push("mutated");
+    directOut.meta.count = 999;
 
-    jest.advanceTimersByTime(60000); // dt=60s < 150s -> prediction emitted
-    expect(r2.send).toHaveBeenCalledTimes(2);
-    const predOut1 = r2.send.mock.calls[1][0][0];
-    expect(predOut1._msgid).toBeDefined();
-    expect(predOut1._msgid).not.toBe("m2b");
-    expect(predOut1.payload).toBeGreaterThan(directOut.payload);
+    // Last corrected temp (at t=10m) is ~21.33, whereas lookAhead (+2m) shifts directOut higher
+    const lastCorrectedTemp = directOut.payload - directOut.rate * 2;
+    expect(directOut.payload).toBeGreaterThan(lastCorrectedTemp);
+
+    jest.advanceTimersByTime(600000); // t=20m
+    expect(node.send).toHaveBeenCalledTimes(2);
+    expect(r2.send).toHaveBeenCalledTimes(1);
+    const predOut = node.send.mock.calls[1][0][0];
+    expect(predOut._msgid).toBeDefined();
+    expect(predOut._msgid).not.toBe("m2");
+    expect(predOut.meta).toEqual({ tags: ["orig"], count: 0 });
     expect(node.status).toHaveBeenLastCalledWith(
       expect.objectContaining({ shape: "ring" })
     );
 
-    jest.advanceTimersByTime(60000); // dt=120s < 150s -> prediction emitted
-    expect(r2.send).toHaveBeenCalledTimes(3);
-
-    jest.advanceTimersByTime(60000); // dt=180s >= 150s -> stale pause
-    expect(r2.send).toHaveBeenCalledTimes(3);
+    // Advance past 1h since last measurement (t=10m -> t=70m)
+    jest.advanceTimersByTime(5 * 600000); // t=70m (dt = 3600s >= maxPredictGap)
     expect(node.status).toHaveBeenLastCalledWith(
       expect.objectContaining({
         fill: "yellow",
         shape: "ring",
-        text: expect.stringMatching(/^Stale \(last /),
+        text: `Stale (last ${lastCorrectedTemp.toFixed(2)} °C)`,
       })
     );
+    const sendCountAtStale = node.send.mock.calls.length;
+    jest.advanceTimersByTime(1200000); // no further extrapolation while stale
+    expect(node.send).toHaveBeenCalledTimes(sendCountAtStale);
 
-    // No further predictions while stale
-    jest.advanceTimersByTime(120000);
-    expect(r2.send).toHaveBeenCalledTimes(3);
-    expect(latestSend).toHaveBeenCalled();
+    // Reconnect after stale gap re-initializes cleanly (no rate sign inversion)
+    const r3 = sendInput({ _msgid: "m3", payload: 19.5, topic: "t" });
+    const resetOut = r3.send.mock.calls[0][0][0];
+    expect(resetOut.payload).toBeCloseTo(19.5, 10);
+    expect(resetOut.rate).toBe(0);
+    expect(resetOut.slowConfidence).toBe(0);
+    close();
+  });
 
-    // Resumes on next valid measurement
-    const r3 = sendInput({ _msgid: "m3", payload: 23, topic: "t" });
-    expect(r3.send).toHaveBeenCalledTimes(1);
-    jest.advanceTimersByTime(60000);
-    expect(r3.send).toHaveBeenCalledTimes(2);
+  it("calls done(err) on input errors and node.error on timer errors without throwing", () => {
+    jest.useFakeTimers();
+    const { node, sendInput, close } = createHarness({ predictInterval: 60 });
+
+    sendInput({ payload: 20 });
+    jest.spyOn(IMMFilter.prototype, "step").mockImplementationOnce(() => {
+      throw new RangeError("step boom");
+    });
+    const failedInput = sendInput({ payload: 21 });
+    expect(failedInput.done).toHaveBeenCalledTimes(1);
+    expect(failedInput.done.mock.calls[0][0]).toBeInstanceOf(RangeError);
+    expect(node.status).toHaveBeenLastCalledWith({
+      fill: "red",
+      shape: "dot",
+      text: "Filter error",
+    });
+
+    // Re-arm timer, then force predict() to throw on timer tick
+    sendInput({ payload: 20.2 });
+    jest.spyOn(IMMFilter.prototype, "predict").mockImplementationOnce(() => {
+      throw new RangeError("predict boom");
+    });
+    expect(() => jest.advanceTimersByTime(60000)).not.toThrow();
+    expect(node.error).toHaveBeenCalledTimes(1);
+    expect(node.status).toHaveBeenLastCalledWith({
+      fill: "red",
+      shape: "dot",
+      text: "Prediction error",
+    });
     close();
   });
 
@@ -301,9 +387,10 @@ describe("KalmanTempNode", () => {
 
     jest.advanceTimersByTime(180000);
     expect(send).toHaveBeenCalledTimes(1);
+    expect(node.send).not.toHaveBeenCalled();
   });
 
-  it("validates kalman-temp.html editor validators and fastQFactor migration", () => {
+  it("validates kalman-temp.html editor validators, non-mutating migration, and examples/OpenWeatherMap.json", () => {
     const { def, RED, elements } = loadEditorDefinition();
     expect(def).toBeDefined();
 
@@ -312,29 +399,41 @@ describe("KalmanTempNode", () => {
     expect(def.defaults.R.validate("0")).toBe(false);
     expect(def.defaults.R.validate("-1")).toBe(false);
     expect(def.defaults.R.validate("")).toBe(false);
+    expect(def.defaults.R.validate(1e7)).toBe(false);
 
     expect(def.defaults.Q.validate("0.001")).toBe(true);
     expect(def.defaults.Q.validate("0")).toBe(false);
     expect(def.defaults.Q.validate("abc")).toBe(false);
+    expect(def.defaults.Q.validate(1e7)).toBe(false);
 
     expect(def.defaults.predictInterval.validate("1")).toBe(true);
+    expect(def.defaults.predictInterval.validate("86400")).toBe(true);
+    expect(def.defaults.predictInterval.validate("86401")).toBe(false);
     expect(def.defaults.predictInterval.validate("0")).toBe(false);
     expect(def.defaults.predictInterval.validate("0.5")).toBe(false);
 
+    expect(def.defaults.lookAhead.validate(undefined)).toBe(true);
     expect(def.defaults.lookAhead.validate("0")).toBe(true);
-    expect(def.defaults.lookAhead.validate("30")).toBe(true);
+    expect(def.defaults.lookAhead.validate("86400")).toBe(true);
+    expect(def.defaults.lookAhead.validate("86401")).toBe(false);
+    expect(def.defaults.lookAhead.validate("")).toBe(false);
     expect(def.defaults.lookAhead.validate("-1")).toBe(false);
 
-    expect(def.defaults.fastQFactor.validate("")).toBe(true);
+    expect(def.defaults.fastQFactor.required).toBe(true);
+    expect(def.defaults.fastQFactor.validate(undefined)).toBe(true);
+    expect(def.defaults.fastQFactor.validate("")).toBe(false);
+    expect(def.defaults.fastQFactor.validate("   ")).toBe(false);
+    expect(def.defaults.fastQFactor.validate(null)).toBe(false);
+    expect(def.defaults.fastQFactor.validate("0.5")).toBe(false);
+    expect(def.defaults.fastQFactor.validate("1")).toBe(true);
     expect(def.defaults.fastQFactor.validate("10")).toBe(true);
-    expect(def.defaults.fastQFactor.validate("0")).toBe(false);
-    expect(def.defaults.fastQFactor.validate("-2")).toBe(false);
+    expect(def.defaults.fastQFactor.validate("1000001")).toBe(false);
 
-    // Upgraded node migration (fastQFactor === undefined -> 1 + notify)
+    // Upgraded node migration does NOT mutate `this.fastQFactor`
     const legacyNode: any = { fastQFactor: undefined };
     def.oneditprepare.call(legacyNode);
-    expect(legacyNode.fastQFactor).toBe(1);
-    expect(elements["#node-input-fastQFactor"].val).toHaveBeenCalledWith(1);
+    expect(legacyNode.fastQFactor).toBeUndefined();
+    expect(elements["#node-input-fastQFactor"].val).toHaveBeenCalledWith("1");
     expect(RED.notify).toHaveBeenCalledWith(
       expect.stringContaining("defaulted to 1"),
       "info"
@@ -343,7 +442,9 @@ describe("KalmanTempNode", () => {
     // Blank defaults backfilled
     expect(elements["#node-input-R"].val).toHaveBeenCalledWith("0.2");
     expect(elements["#node-input-Q"].val).toHaveBeenCalledWith("0.001");
-    expect(elements["#node-input-predictInterval"].val).toHaveBeenCalledWith("60");
+    expect(elements["#node-input-predictInterval"].val).toHaveBeenCalledWith(
+      "60"
+    );
     expect(elements["#node-input-lookAhead"].val).toHaveBeenCalledWith("0");
 
     // Existing node with fastQFactor keeps its value without notification
@@ -352,5 +453,17 @@ describe("KalmanTempNode", () => {
     def.oneditprepare.call(currentNode);
     expect(currentNode.fastQFactor).toBe(10);
     expect(RED.notify).not.toHaveBeenCalled();
+
+    // OpenWeatherMap example passes every validator with IMM enabled
+    const exampleNode = (openWeatherExample as any[]).find(
+      (n) => n.type === "kalman-temp"
+    );
+    expect(exampleNode).toBeDefined();
+    expect(exampleNode.fastQFactor).toBe(10);
+    for (const [key, spec] of Object.entries<any>(def.defaults)) {
+      if (typeof spec.validate === "function") {
+        expect(spec.validate(exampleNode[key])).toBe(true);
+      }
+    }
   });
 });
