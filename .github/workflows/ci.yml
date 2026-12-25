@@ -34,6 +34,7 @@ jobs:
           test -f dist/imm-filter.js
           test -f dist/kalman-filter.js
           test -z "$(find dist -name '*.test.js' -o -name '*.spec.js')"
+          ! grep -rn "globalThis" dist/*.js
           node -e "const fn = require('./dist/kalman-temp.js'); if (typeof fn !== 'function') throw new Error('Expected node initializer function'); let registered; fn({ nodes: { createNode() {}, registerType(name, ctor) { registered = [name, typeof ctor]; } } }); if (!registered || registered[0] !== 'kalman-temp' || registered[1] !== 'function') throw new Error('Unexpected registration: ' + JSON.stringify(registered));"
       - name: Verify npm pack contents
         run: |

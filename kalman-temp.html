@@ -1,16 +1,16 @@
 <script type="text/javascript">
   (function () {
-    const DEFAULTS = {
+    var DEFAULTS = {
       R: 0.2,
       Q: 0.001,
       predictInterval: 60,
       lookAhead: 0,
       fastQFactor: 10,
     };
-    const MAX_NOISE = 1e6;
-    const MAX_INTERVAL = 86400;
-    const MAX_LOOK_AHEAD = 86400;
-    const MAX_FAST_Q = 1e6;
+    var MAX_NOISE = 1e6;
+    var MAX_INTERVAL = 86400;
+    var MAX_LOOK_AHEAD = 86400;
+    var MAX_FAST_Q = 1e6;
 
     function isBlank(raw) {
       return (
@@ -27,8 +27,8 @@
       ) {
         return NaN;
       }
-      const n = Number(raw);
-      return Number.isFinite(n) ? n : NaN;
+      var n = Number(raw);
+      return isFinite(n) ? n : NaN;
     }
 
     RED.nodes.registerType("kalman-temp", {
@@ -40,42 +40,42 @@
           value: DEFAULTS.R,
           required: true,
           validate: function (v) {
-            const n = parseNum(v);
-            return Number.isFinite(n) && n > 0 && n <= MAX_NOISE;
+            var n = parseNum(v);
+            return isFinite(n) && n > 0 && n <= MAX_NOISE;
           },
         },
         Q: {
           value: DEFAULTS.Q,
           required: true,
           validate: function (v) {
-            const n = parseNum(v);
-            return Number.isFinite(n) && n > 0 && n <= MAX_NOISE;
+            var n = parseNum(v);
+            return isFinite(n) && n > 0 && n <= MAX_NOISE;
           },
         },
         predictInterval: {
           value: DEFAULTS.predictInterval,
           required: true,
           validate: function (v) {
-            const n = parseNum(v);
-            return Number.isFinite(n) && n >= 1 && n <= MAX_INTERVAL;
+            var n = parseNum(v);
+            return isFinite(n) && n >= 1 && n <= MAX_INTERVAL;
           },
         },
         lookAhead: {
           value: DEFAULTS.lookAhead,
-          required: true,
+          required: false,
           validate: function (v) {
             if (v === undefined) return true;
-            const n = parseNum(v);
-            return Number.isFinite(n) && n >= 0 && n <= MAX_LOOK_AHEAD;
+            var n = parseNum(v);
+            return isFinite(n) && n >= 0 && n <= MAX_LOOK_AHEAD;
           },
         },
         fastQFactor: {
           value: DEFAULTS.fastQFactor,
-          required: true,
+          required: false,
           validate: function (v) {
             if (v === undefined) return true;
-            const n = parseNum(v);
-            return Number.isFinite(n) && n >= 1 && n <= MAX_FAST_Q;
+            var n = parseNum(v);
+            return isFinite(n) && n >= 1 && n <= MAX_FAST_Q;
           },
         },
         topic: { value: "", required: false },
@@ -87,8 +87,8 @@
         return this.label || "Kalman Temp";
       },
       oneditprepare: function () {
-        ["R", "Q", "predictInterval", "lookAhead"].forEach((key) => {
-          const el = $(`#node-input-${key}`);
+        ["R", "Q", "predictInterval", "lookAhead"].forEach(function (key) {
+          var el = $("#node-input-" + key);
           if (el.length && isBlank(el.val())) {
             el.val(String(DEFAULTS[key]));
           }
@@ -106,6 +106,16 @@
           $("#node-input-fastQFactor").val(String(DEFAULTS.fastQFactor));
         } else {
           $("#node-input-fastQFactor").val(this.fastQFactor);
+        }
+      },
+      oneditsave: function () {
+        var fq = $("#node-input-fastQFactor");
+        if (fq.length && isBlank(fq.val())) {
+          fq.val(String(DEFAULTS.fastQFactor));
+        }
+        var la = $("#node-input-lookAhead");
+        if (la.length && isBlank(la.val())) {
+          la.val(String(DEFAULTS.lookAhead));
         }
       },
     });
