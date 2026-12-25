@@ -1,78 +1,202 @@
 <script type="text/javascript">
+  (function () {
+    const DEFAULTS = {
+      R: 0.2,
+      Q: 0.001,
+      predictInterval: 60,
+      lookAhead: 0,
+      fastQFactor: 10,
+    };
+    const MAX_NOISE = 1e6;
+    const MAX_INTERVAL = 86400;
+    const MAX_LOOK_AHEAD = 86400;
+    const MAX_FAST_Q = 1e6;
+
+    function isBlank(raw) {
+      return (
+        raw === undefined ||
+        raw === null ||
+        (typeof raw === "string" && raw.trim() === "")
+      );
+    }
+
+    function parseNum(raw) {
+      if (
+        typeof raw !== "number" &&
+        (typeof raw !== "string" || raw.trim() === "")
+      ) {
+        return NaN;
+      }
+      const n = Number(raw);
+      return Number.isFinite(n) ? n : NaN;
+    }
+
     RED.nodes.registerType("kalman-temp", {
-        category: "function",
-        color: "#a6bbcf",
-        defaults: {
-            label: { value: "", required: false },
-            R: { value: 0.2, required: true, validate: RED.validators.number() },
-            Q: { value: 0.001, required: true, validate: RED.validators.number() },
-            predictInterval: { value: 60, required: true, validate: RED.validators.number() },
-            lookAhead: { value: 0, required: true, validate: RED.validators.number() },
-            fastQFactor: { value: 10, required: false, validate: RED.validators.number() },
-            topic: { value: "", required: false },
+      category: "function",
+      color: "#a6bbcf",
+      defaults: {
+        label: { value: "", required: false },
+        R: {
+          value: DEFAULTS.R,
+          required: true,
+          validate: function (v) {
+            const n = parseNum(v);
+            return Number.isFinite(n) && n > 0 && n <= MAX_NOISE;
+          },
         },
-        inputs: 1,
-        outputs: 1,
-        icon: "font-awesome/fa-thermometer-half",
-        label: function () {
-            return this.label || "Kalman Temp";
+        Q: {
+          value: DEFAULTS.Q,
+          required: true,
+          validate: function (v) {
+            const n = parseNum(v);
+            return Number.isFinite(n) && n > 0 && n <= MAX_NOISE;
+          },
+        },
+        predictInterval: {
+          value: DEFAULTS.predictInterval,
+          required: true,
+          validate: function (v) {
+            const n = parseNum(v);
+            return Number.isFinite(n) && n >= 1 && n <= MAX_INTERVAL;
+          },
+        },
+        lookAhead: {
+          value: DEFAULTS.lookAhead,
+          required: true,
+          validate: function (v) {
+            if (v === undefined) return true;
+            const n = parseNum(v);
+            return Number.isFinite(n) && n >= 0 && n <= MAX_LOOK_AHEAD;
+          },
+        },
+        fastQFactor: {
+          value: DEFAULTS.fastQFactor,
+          required: true,
+          validate: function (v) {
+            if (v === undefined) return true;
+            const n = parseNum(v);
+            return Number.isFinite(n) && n >= 1 && n <= MAX_FAST_Q;
+          },
+        },
+        topic: { value: "", required: false },
+      },
+      inputs: 1,
+      outputs: 1,
+      icon: "font-awesome/fa-thermometer-half",
+      label: function () {
+        return this.label || "Kalman Temp";
+      },
+      oneditprepare: function () {
+        ["R", "Q", "predictInterval", "lookAhead"].forEach((key) => {
+          const el = $(`#node-input-${key}`);
+          if (el.length && isBlank(el.val())) {
+            el.val(String(DEFAULTS[key]));
+          }
+        });
+
+        // Migration support: populate the input with 1 without mutating `this.fastQFactor`
+        // so Done marks the flow dirty and Cancel leaves the node untouched.
+        if (this.fastQFactor === undefined) {
+          $("#node-input-fastQFactor").val("1");
+          RED.notify(
+            "Fast Q Factor defaulted to 1 for this upgraded node (new nodes use 10)",
+            "info"
+          );
+        } else if (isBlank(this.fastQFactor)) {
+          $("#node-input-fastQFactor").val(String(DEFAULTS.fastQFactor));
+        } else {
+          $("#node-input-fastQFactor").val(this.fastQFactor);
         }
-        ,
-        oneditprepare: function() {
-            // Migration support: if fastQFactor is undefined (upgraded node), set it to 1
-            // and show a notification so the user knows the default changed.
-            if (this.fastQFactor === undefined) {
-                this.fastQFactor = 1;
-                $("#node-input-fastQFactor").val(1);
-                RED.notify("Fast Q Factor defaulted to 1 for this upgraded node (new nodes use 10)", "info");
-            } else {
-                $("#node-input-fastQFactor").val(this.fastQFactor);
-            }
-        }
+      },
     });
+  })();
 </script>
 
 <script type="text/html" data-template-name="kalman-temp">
-    <div class="form-row">
-        <label for="node-input-label"><i class="fa fa-tag"></i> Name</label>
-        <input type="text" id="node-input-label">
-    </div>
-    <div class="form-row">
-        <label for="node-input-R"><i class="fa fa-cog"></i> Measurement Noise (R) (°C)</label>
-        <input type="text" id="node-input-R">
-    </div>
-    <div class="form-row">
-        <label for="node-input-Q"><i class="fa fa-cog"></i> Rate Noise (Q) (°C/min/√min)</label>
-        <input type="text" id="node-input-Q">
-    </div>
-    <div class="form-row">
-        <label for="node-input-predictInterval"><i class="fa fa-cog"></i> Predict Interval (seconds)</label>
-        <input type="text" id="node-input-predictInterval">
-    </div>
-    <div class="form-row">
-        <label for="node-input-lookAhead"><i class="fa fa-cog"></i> Look Ahead (seconds)</label>
-        <input type="text" id="node-input-lookAhead">
-    </div>
-    <div class="form-row">
-        <label for="node-input-fastQFactor"><i class="fa fa-cog"></i> Fast Q Factor (multiplier)</label>
-        <input type="text" id="node-input-fastQFactor">
-    </div>
-    <div class="form-row">
-        <label for="node-input-topic"><i class="fa fa-tasks"></i> Topic</label>
-        <input type="text" id="node-input-topic">
-    </div>
+  <div class="form-row">
+    <label for="node-input-label"><i class="fa fa-tag"></i> Name</label>
+    <input type="text" id="node-input-label" placeholder="Kalman Temp" />
+  </div>
+  <div class="form-row">
+    <label for="node-input-R"><i class="fa fa-cog"></i> Measurement Noise (R) (°C)</label>
+    <input type="text" id="node-input-R" placeholder="0.2" />
+  </div>
+  <div class="form-row">
+    <label for="node-input-Q"><i class="fa fa-cog"></i> Rate Noise (Q) (°C/min/√min)</label>
+    <input type="text" id="node-input-Q" placeholder="0.001" />
+  </div>
+  <div class="form-row">
+    <label for="node-input-predictInterval"><i class="fa fa-cog"></i> Predict Interval (seconds)</label>
+    <input type="text" id="node-input-predictInterval" placeholder="60" />
+  </div>
+  <div class="form-row">
+    <label for="node-input-lookAhead"><i class="fa fa-cog"></i> Look Ahead (seconds)</label>
+    <input type="text" id="node-input-lookAhead" placeholder="0" />
+  </div>
+  <div class="form-row">
+    <label for="node-input-fastQFactor"><i class="fa fa-cog"></i> Fast Q Factor (multiplier)</label>
+    <input type="text" id="node-input-fastQFactor" placeholder="10" />
+  </div>
+  <div class="form-row">
+    <label for="node-input-topic"><i class="fa fa-tasks"></i> Topic</label>
+    <input type="text" id="node-input-topic" />
+  </div>
 </script>
 
 <script type="text/html" data-help-name="kalman-temp">
-    <p>Applies a Kalman filter to smooth temperature readings.</p>
-    <p><strong>Default Configuration:</strong></p>
-    <ul>
-        <li><strong>R:</strong> Measurement noise covariance (°C)</li>
-        <li><strong>Q:</strong> Process noise covariance (°C/min/√min) - change with caution</li>
-        <li><strong>Fast Q Factor:</strong> Multiplier applied to Q for the fast model (default 10 for new nodes, 1 for upgraded nodes)</li>
-        <li><strong>Predict Interval:</strong> Interval for prediction updates (seconds)</li>
-        <li><strong>Look Ahead:</strong> Time in seconds to predict ahead for output</li>
-        <li><strong>Label:</strong> Custom label for the node</li>
-        <li><strong>Topic:</strong> Custom topic for the output message</li>
-    </ul>
+  <p>
+    Applies a 2-mode Interacting Multiple Model (IMM) Kalman filter to smooth
+    temperature readings and estimate the rate of change, with periodic
+    predictions between sensor updates.
+  </p>
+
+  <h3>Inputs</h3>
+  <dl class="message-properties">
+    <dt>payload <span class="property-type">number | string</span></dt>
+    <dd>Measured temperature reading in °C (finite number or numeric string).</dd>
+  </dl>
+
+  <h3>Outputs</h3>
+  <dl class="message-properties">
+    <dt>payload <span class="property-type">number</span></dt>
+    <dd>Filtered (or predicted) temperature in °C.</dd>
+    <dt>rate <span class="property-type">number</span></dt>
+    <dd>Estimated temperature rate of change in °C/min.</dd>
+    <dt>slowConfidence <span class="property-type">number</span></dt>
+    <dd>
+      Posterior probability (0–1) of the slow mode (<code>mu[0]</code>).
+      Values near 1 indicate steady trends; lower values indicate rapid changes.
+    </dd>
+    <dt>topic <span class="property-type">string</span></dt>
+    <dd>Configured node topic, or the incoming message topic if unset.</dd>
+  </dl>
+
+  <h3>Configuration</h3>
+  <ul>
+    <li><strong>R:</strong> Measurement noise standard deviation (°C, &gt; 0 and &le; 1000000).</li>
+    <li><strong>Q:</strong> Process acceleration noise standard deviation (°C/min/√min, &gt; 0 and &le; 1000000) — change with caution.</li>
+    <li><strong>Fast Q Factor:</strong> Multiplier applied to Q for the fast IMM mode (&ge; 1 and &le; 1000000; default <code>10</code> for new nodes, <code>1</code> for upgraded nodes without this field, which behaves as a single Kalman filter).</li>
+    <li><strong>Predict Interval:</strong> Interval in seconds between extrapolated predictions (1–86400).</li>
+    <li><strong>Look Ahead:</strong> Time in seconds to predict ahead for output (0–86400).</li>
+    <li><strong>Name:</strong> Custom label for the node.</li>
+    <li><strong>Topic:</strong> Custom topic for output messages.</li>
+  </ul>
+
+  <h3>Details</h3>
+  <p>
+    The IMM filter combines a slow model (noise <code>Q</code>) and a fast
+    model (noise <code>Q × fastQFactor</code>) using dt-aware continuous-time
+    Markov transitions, mixing mode states and covariances on each measurement
+    so rapid temperature shifts do not cause lasting lag.
+  </p>
+  <p>
+    The node displays live status with the filtered temperature, rate, and active
+    mode (green = slow/single mode, blue = fast mode; solid dot = measurement
+    update, ring = prediction). Non-numeric payloads pause predictions and show
+    a red <em>Invalid input</em> status until the next valid reading. If no
+    valid reading arrives for 1 hour, periodic extrapolation pauses
+    automatically with a yellow <em>Stale</em> status showing the last corrected
+    temperature, and the filter re-initializes cleanly when readings resume.
+    Periodic predictions emit cloned messages with a fresh <code>_msgid</code>.
+  </p>
 </script>

@@ -1,0 +1,9 @@
+node_modules
+.git
+.github
+fixtures
+src
+*.tgz
+*.log
+tsconfig*.json
+jest.config.js

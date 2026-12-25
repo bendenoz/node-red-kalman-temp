@@ -1,7 +1,0 @@
-node_modules/
-src/
-fixtures/
-tests/
-*.test.ts
-*.spec.ts
-docker-compose.yml
